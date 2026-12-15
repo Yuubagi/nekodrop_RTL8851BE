@@ -57,6 +57,14 @@ fn decode(mut s: &str) -> Option<String> {
 }
 // Return inner spans so DPAPI updates leave extensions and namespace declarations intact.
 pub fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    find_element(xml, name, false)
+}
+
+pub(crate) fn child_element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    find_element(xml, name, true)
+}
+
+fn find_element<'a>(xml: &'a str, name: &str, direct: bool) -> Option<&'a str> {
     let mut stack = vec![];
     let mut found = None;
     let mut pos = 0;
@@ -98,7 +106,10 @@ pub fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
             if open != close {
                 return None;
             }
-            if found.is_none() && close.rsplit(':').next()?.eq_ignore_ascii_case(name) {
+            if found.is_none()
+                && (!direct || stack.is_empty())
+                && close.rsplit(':').next()?.eq_ignore_ascii_case(name)
+            {
                 found = Some(&xml[start..i])
             }
         } else if !tag.ends_with('/') {
@@ -296,6 +307,9 @@ extern "system" {
         reason: *mut u32,
     ) -> u32;
     fn WlanConnect(h: usize, id: *const Id, p: *const Connect, r: usize) -> u32;
+    fn WlanSetProfileEapXmlUserData(
+        h: usize, id: *const Id, name: *const u16, flags: u32, xml: *const u16, reserved: usize,
+    ) -> u32;
     fn WlanDisconnect(h: usize, id: *const Id, r: usize) -> u32;
     fn WlanScan(h: usize, id: *const Id, ssid: usize, ie: usize, r: usize) -> u32;
     fn WlanFreeMemory(p: *mut u8);
@@ -550,6 +564,12 @@ pub fn connect_default(id: Uuid, preferred: &str, cancel: &dyn Fn() -> bool) -> 
         std::thread::sleep(Duration::from_secs(1))
     }
     false
+}
+
+pub(crate) fn set_peap_user_data(id: Uuid, profile: &str, xml: &[u16]) -> bool {
+    open().is_ok_and(|h| unsafe {
+        WlanSetProfileEapXmlUserData(h.0, &id.to_bytes_le(), wide(profile).as_ptr(), 0, xml.as_ptr(), 0) == 0
+    })
 }
 #[repr(u32)]
 #[derive(PartialEq, Clone, Copy)]

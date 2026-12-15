@@ -198,6 +198,10 @@ pub struct AdapterProfile {
 }
 
 impl AdapterProfile {
+    pub fn is_rtl8851be(&self) -> bool {
+        self.radio_family.as_deref() == Some("rtl8851be")
+    }
+
     /// The hardware ID Windows binds a driver to: `PCI\VEN_xxxx&DEV_yyyy` or `USB\VID_xxxx&PID_yyyy`.
     pub fn hardware_id(&self) -> String {
         hardware_id_of(self.bus, &self.vendor_id, &self.device_id)
@@ -712,6 +716,26 @@ pub fn classify_instance_id_with_plugins(
     plugin_profiles: &[AdapterProfile],
 ) -> Option<AdapterProfile> {
     if let Some((bus, vendor, device)) = parse_pnp_id(instance_id) {
+        if bus == RadioBus::Pci
+            && instance_id
+                .split('\\')
+                .nth(1)
+                .is_some_and(|id| id.eq_ignore_ascii_case("VEN_10EC&DEV_B851&SUBSYS_E100105B&REV_00"))
+        {
+            return Some(pcie(
+                "10EC",
+                "B851",
+                "Realtek",
+                "RTL8851BE (experimental)",
+                ChipKind::Rtw89,
+                AdapterCapabilities {
+                    supports_concurrent_wifi: true,
+                    ..AdapterCapabilities::RTW89
+                },
+                REALTEK_PROVIDERS,
+                Some("rtl8851be"),
+            ));
+        }
         if matches_prefix_id(instance_id, AX201_SOF_HR_ID) {
             return Some(ax201_sof_hr_profile());
         }
@@ -1000,6 +1024,21 @@ pub fn is_vendor_provider_match(profile: &AdapterProfile, provider: &str) -> boo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rtl8851be_only_matches_tested_board() {
+        let profile = super::match_active(r"pci\ven_10ec&dev_b851&subsys_e100105b&rev_00\4&1")
+            .expect("tested board must be recognized");
+        assert_eq!(profile.chip, super::ChipKind::Rtw89);
+        assert!(profile.capabilities.supports_concurrent_wifi);
+        for id in [
+            r"PCI\VEN_10EC&DEV_B851",
+            r"PCI\VEN_10EC&DEV_B851&SUBSYS_E100105B&REV_01",
+            r"PCI\VEN_10EC&DEV_B851&SUBSYS_000010EC&REV_00",
+            r"PCI\VEN_10EC&DEV_B851&SUBSYS_E100105B&REV_00&extra",
+        ] {
+            assert!(super::match_active(id).is_none(), "{id}");
+        }
+    }
     use super::*;
     use std::collections::HashSet;
 

@@ -8,15 +8,19 @@
 #include "awdl_schedule.h"
 #include "pipe_server.h"
 #include "radio_link.h"
+#include "proxy.h"
+#include "rtw8851be_power.h"
 #include "rtw8922a.h"
 #include "rtw89_awdl_ba.h"
 #include "rtw89_radiotap.h"
 #include "rx_ba_reorder.h"
+#include "wifi_sta.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -175,7 +179,8 @@ std::string mac_string(const rtw89::MacAddress& mac) {
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fputs("usage: nekodrop-radio-rtw89 <channel> [--width 20|40|80] [--country XX] "
-                   "[--fw-dir DIR] [--aggregate] [--no-tx-amsdu] [--no-rx-block-ack]\n",
+                   "[--fw-dir DIR] [--aggregate] [--no-tx-amsdu] [--no-rx-block-ack] "
+                   "[--rtl8851be [--sta-config FILE]]\n",
                    stderr);
         return 2;
     }
@@ -192,6 +197,8 @@ int main(int argc, char** argv) {
     bool aggregate = true;
     bool tx_amsdu = true;
     bool rx_block_ack = true;
+    bool rtl8851be = false;
+    std::string sta_config_path;
     std::filesystem::path fw_dir_arg;
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -212,16 +219,92 @@ int main(int argc, char** argv) {
                 if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
         } else if (arg == "--aggregate") {
             aggregate = true;
+        } else if (arg == "--rtl8851be") {
+            rtl8851be = true;
         } else if (arg == "--no-tx-amsdu") {
             tx_amsdu = false;
         } else if (arg == "--no-rx-block-ack") {
             rx_block_ack = false;
         } else if (arg == "--fw-dir" && i + 1 < argc) {
             fw_dir_arg = argv[++i];
+        } else if (arg == "--sta-config" && i + 1 < argc) {
+            sta_config_path = argv[++i];
         } else {
             std::fprintf(stderr, "nekodrop-radio-rtw89: unknown option %s\n", argv[i]);
             return 2;
         }
+    }
+
+    if (!rtl8851be && !sta_config_path.empty()) {
+        std::fputs("this radio does not accept --sta-config without --rtl8851be\n", stderr);
+        return 2;
+    }
+    if (rtl8851be) {
+        if (country != "JP" || width != 20 || (initial_ch != 6 && initial_ch != 44)) {
+            std::fputs("RTL8851BE needs JP, 20 MHz, and channel 6 or indoor channel 44\n", stderr);
+            return 2;
+        }
+        StaConfig station_config;
+        if (!sta_config_path.empty()) {
+            std::string config_error;
+            if (!station_config.load(sta_config_path, config_error)) {
+                std::fprintf(stderr, "RTL8851BE station configuration: %s\n", config_error.c_str());
+                return 2;
+            }
+            if (station_config.channel != initial_ch &&
+                !(station_config.channel == 9 && (initial_ch == 6 || initial_ch == 44))) {
+                std::fputs("RTL8851BE station trial requires a shared channel or AP 9 with AWDL 6 or indoor 44\n", stderr);
+                return 2;
+            }
+            if (!station_config.psk_hex.empty() &&
+                (station_config.psk_hex.size() != 64 ||
+                 !std::ranges::all_of(station_config.psk_hex, [](unsigned char c) { return std::isxdigit(c); }))) {
+                std::fputs("RTL8851BE station trial requires a 64-digit hexadecimal PSK\n", stderr);
+                return 2;
+            }
+            if (station_config.tap.empty() || (station_config.bssid[0] & 1) ||
+                std::ranges::all_of(station_config.bssid, [](uint8_t b) { return b == 0; })) {
+                std::fputs("RTL8851BE station trial requires a named TAP adapter and a unicast AP BSSID\n", stderr);
+                return 2;
+            }
+            station_config.max_width = 20;
+            station_config.block_ack = false;
+            station_config.he = false;
+        }
+        std::setvbuf(stdout, nullptr, _IONBF, 0);
+        SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+        // The shared station and AWDL serialize transmissions on one AX
+        // descriptor. A default Windows timer tick per frame backs up TAP.
+        const bool station_timer = !sta_config_path.empty() && timeBeginPeriod(1) == TIMERR_NOERROR;
+        std::thread input;
+        if (service_stdin_available()) input = std::thread(read_service_stdin);
+        RegProxy proxy;
+        std::string error;
+        std::uint8_t cut = 0;
+        bool ready = false;
+        if (proxy.open(error, 0x10ec, 0xb851) && proxy.subsystem_id() == 0xe100105b) {
+            const bool powered = rtw89::rtl8851be_power_on(proxy, cut, error);
+            if (powered) {
+                const auto calibration = rtw89::read_rtl8851be_calibration(proxy, error);
+                const auto fw_dir = fw_dir_arg.empty() ? exe_directory() / L"firmware" : fw_dir_arg;
+                const auto mode = initial_ch == 44 ? rtw89::Rtl8851beRun::JapanIndoorRadioLink : rtw89::Rtl8851beRun::JapanRadioLink;
+                ready = calibration && rtw89::rtl8851be_download_firmware(
+                    proxy, cut, *calibration, fw_dir, error, mode, &g_stop,
+                    sta_config_path.empty() ? nullptr : &station_config);
+            }
+            std::string shutdown_error;
+            if (!rtw89::rtl8851be_power_off(proxy, cut, shutdown_error)) {
+                error += " " + shutdown_error;
+                ready = false;
+            }
+        } else if (error.empty()) {
+            error = "RTL8851BE subsystem is outside the tested board profile";
+        }
+        g_stop.store(true);
+        if (input.joinable()) input.join();
+        if (station_timer) timeEndPeriod(1);
+        if (!ready) log_line("bring-up failed: " + error);
+        return ready ? 0 : 1;
     }
 
     const auto band = initial_ch <= 13 ? rtw89::Band::Ghz2 : rtw89::Band::Ghz5;

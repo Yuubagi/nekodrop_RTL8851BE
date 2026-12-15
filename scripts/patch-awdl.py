@@ -2103,6 +2103,55 @@ owl_peers_h = root / 'upstream' / 'owl' / 'src' / 'peers.h'
 owl_peers_c = root / 'upstream' / 'owl' / 'src' / 'peers.c'
 patch_once(
     owl_peers_h,
+    'int sparse_link;',
+    '\tuint64_t timeout;\n',
+    '\tuint64_t timeout;\n'
+    '\tint sparse_link;\n',
+    'retain the cross-band trial flag in the peer state',
+)
+patch_once(
+    owl_peers_c,
+    'NEKODROP_AWDL_SPARSE_PEERS',
+    '\tstate->timeout = PEERS_DEFAULT_TIMEOUT;\n',
+    '\t/* The RTL8851BE cross-band trial can miss several peer announcements while on the AP. */\n'
+    '\tconst char *sparse_peers = getenv("NEKODROP_AWDL_SPARSE_PEERS");\n'
+    '\tstate->sparse_link = sparse_peers && strcmp(sparse_peers, "1") == 0;\n'
+    '\tstate->timeout = state->sparse_link ? 8000000 : PEERS_DEFAULT_TIMEOUT;\n',
+    'keep sparse AWDL peers registered in the opt-in cross-band trial',
+)
+patch_once(
+    root / 'upstream' / 'owl' / 'daemon' / 'core.c',
+    '/* The cross-band radio buffers frames until its actual AWDL window. */',
+    '\t\tin = awdl_can_send_in(awdl_state, now, AWDL_MULTICAST_GUARD_TU);\n'
+    '\t\tif (awdl_is_multicast_eaw(awdl_state, now) && (in == 0)) { /* we can send now */\n',
+    '\t\t/* The cross-band radio buffers frames until its actual AWDL window. */\n'
+    '\t\tin = awdl_state->peers.sparse_link ? 0 : awdl_can_send_in(awdl_state, now, AWDL_MULTICAST_GUARD_TU);\n'
+    '\t\tif (awdl_state->peers.sparse_link || (awdl_is_multicast_eaw(awdl_state, now) && in == 0)) {\n',
+    'route discovery multicast through the cross-band radio schedule',
+)
+patch_once(
+    root / 'upstream' / 'owl' / 'daemon' / 'core.c',
+    '/* The cross-band radio schedules directed replies using live receive timing. */',
+    '\t\t\tin = awdl_can_send_unicast_in(awdl_state, peer, now, AWDL_UNICAST_GUARD_TU);\n',
+    '\t\t\t/* The cross-band radio schedules directed replies using live receive timing. */\n'
+    '\t\t\tin = awdl_state->peers.sparse_link ? 0 :\n'
+    '\t\t\t\tawdl_can_send_unicast_in(awdl_state, peer, now, AWDL_UNICAST_GUARD_TU);\n',
+    'route directed replies through the cross-band radio schedule',
+)
+patch_once(
+    root / 'upstream' / 'owl' / 'daemon' / 'core.c',
+    '/* Give the cross-band radio two fresh announcements per EAW. */',
+    '\tev_timer_rearm(loop, timer, usec_to_sec(next_aw + ieee80211_tu_to_usec(mif_offset)));\n',
+    '\tuint64_t delay = next_aw + ieee80211_tu_to_usec(mif_offset);\n'
+    '\t/* Give the cross-band radio two fresh announcements per EAW. */\n'
+    '\tuint64_t half_eaw = ieee80211_tu_to_usec(eaw_len / 2);\n'
+    '\tif (awdl_state->peers.sparse_link && half_eaw && delay > half_eaw)\n'
+    '\t\tdelay -= half_eaw;\n'
+    '\tev_timer_rearm(loop, timer, usec_to_sec(delay));\n',
+    'offer MIFs at two phases for the cross-band radio',
+)
+patch_once(
+    owl_peers_h,
     'signed char last_rssi;',
     '\tuint8_t version;\n'
     '\tuint8_t devclass;\n',
@@ -2285,6 +2334,33 @@ patch_once(
     '\tif (!winawdl_bh_rotation_enabled())\n'
     '\t\tlog_info("automatic black-hole MAC rotation disabled (-R)");\n',
     'main.c log when -R disables rotation',
+)
+
+discovery_trace = root / 'awdl' / 'win' / 'discovery_trace.h'
+discovery_trace.write_bytes((_awdl_helpers / 'discovery_trace.h').read_bytes())
+patch_once(
+    io_win_c,
+    '#include "discovery_trace.h"',
+    '#include "host_frame.h"\n',
+    '#include "discovery_trace.h"\n#include "host_frame.h"\n',
+    'include opt-in AirDrop TCP timing',
+)
+patch_once(
+    io_win_c,
+    'trace_discovery_tcp(packet, packet_len, 0);',
+    '\tif (!host || !packet)\n\t\treturn 0;\n',
+    '\tif (!host || !packet)\n\t\treturn 0;\n'
+    '\ttrace_discovery_tcp(packet, packet_len, 0);\n',
+    'trace incoming AirDrop TCP packets',
+)
+patch_once(
+    io_win_c,
+    'trace_discovery_tcp(packet, packet_len, 1);',
+    '\t\tif (frame_len > 0) {\n\t\t\t*len = frame_len;\n',
+    '\t\tif (frame_len > 0) {\n'
+    '\t\t\ttrace_discovery_tcp(packet, packet_len, 1);\n'
+    '\t\t\t*len = frame_len;\n',
+    'trace outgoing AirDrop TCP packets',
 )
 
 awdl_cmake = root / 'awdl' / 'CMakeLists.txt'

@@ -1,6 +1,47 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use super::*;
+
+// Keep the verified on-demand channel policy. Never infer indoor use from an AP.
+fn rtl8851_channel(pin: i32) -> i32 {
+    if pin == 44 { 44 } else { 6 }
+}
+
+fn rtl8851_station_error(pin: i32, net: Option<&WlanNetwork>) -> Option<&'static str> {
+    let Some(n) = net else { return Some("no-current-wifi") };
+    if !matches!(pin, 0 | 6 | 44) || n.channel != rtl8851_channel(pin) {
+        return Some("same-channel-required");
+    }
+    if let Some(reason) = crate::wlan::unjoinable(n) {
+        return Some(reason);
+    }
+    if n.open || n.security != "WPA2-Personal" {
+        return Some("wpa2-personal-required");
+    }
+    let valid_key = match &n.psk_hex {
+        Some(k) => k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => n.passphrase.as_ref().is_some_and(|p| {
+            (8..=63).contains(&p.len()) && !crate::wlan::has_line_break_or_null(p)
+        }),
+    };
+    let mut bssid = [0u8; 6];
+    if !valid_key || !(1..=32).contains(&n.ssid.len())
+        || crate::wlan::has_line_break_or_null(&n.ssid)
+        || hex::decode_to_slice(n.bssid.replace(':', ""), &mut bssid).is_err()
+        || bssid == [0; 6] || bssid[0] & 1 != 0
+    {
+        return Some("invalid-station-profile");
+    }
+    None
+}
+
 impl SupervisorInner {
+    // Channel and TAP availability can change without a change of SSID.
+    // Don't put these transient failures into the seven-day network cache.
+    pub(super) fn station_unavailable(&mut self, reason: &str) {
+        self.note(format!("RTL8851BE: {reason}, using on-demand AirDrop"));
+        self.concurrent_fallback = reason.into();
+        self.stop();
+    }
     pub(super) fn relaunch(&mut self) {
         if self.rt.wanted
             && !self.rt.retained
@@ -62,6 +103,9 @@ impl Supervisor {
         let c = old
             .or_else(|| self.hw.find(None))
             .ok_or("no supported Wi-Fi card")?;
+        if c.profile.is_rtl8851be() && !self.lock().config.country.eq_ignore_ascii_case("JP") {
+            return Err("RTL8851BE requires the Japan (JP) radio region".into());
+        }
         let concurrent = {
             let mut s = self.lock();
             if s.rt.epoch != epoch {
@@ -72,6 +116,7 @@ impl Supervisor {
             s.effective_mode() == NetMode::Concurrent
         };
         let native = fresh && !card::bound_to_proxy(&c);
+        let shared_channel = concurrent && c.profile.is_rtl8851be();
         if native {
             let data = self.hw.native(&c);
             let wired = data.current.is_none() && self.hw.wired();
@@ -93,6 +138,12 @@ impl Supervisor {
                     s.rt.windows_ssid = net.ssid.clone()
                 }
                 if concurrent {
+                    if shared_channel {
+                        if let Some(reason) = rtl8851_station_error(s.config.pin_channel, data.current.as_ref()) {
+                            s.station_unavailable(reason);
+                            return Ok(());
+                        }
+                    }
                     s.rt.known.import_profiles(data.saved);
                     if wired {
                         s.note("Wi-Fi: a wired connection is up; not joining a saved network on its own");
@@ -153,26 +204,47 @@ impl Supervisor {
                 }
                 self.save(&s)
             }
-            self.hw.backup(&c)?;
+            if !shared_channel {
+                self.hw.backup(&c)?;
+            }
         }
         let (net, cfg, gen) = {
             let mut s = self.lock();
             if s.rt.epoch != epoch {
                 return Ok(());
             }
-            s.rt.card = Some(c.clone());
-            s.rt.vendor_returned = false;
             let n = if concurrent && !s.rt.user_off {
                 s.rt.net.clone()
             } else {
                 None
             };
+            if shared_channel {
+                if let Some(reason) = rtl8851_station_error(s.config.pin_channel, n.as_ref()) {
+                    s.station_unavailable(reason);
+                    return Ok(());
+                }
+            }
             s.ssid = n.as_ref().map(|n| n.ssid.clone()).unwrap_or_default();
             (n, s.config.clone(), s.rt.generation)
         };
         let tap = net.as_ref().and_then(|_| self.hw.tap());
-        if self.lock().rt.epoch != epoch {
+        if shared_channel && tap.is_none() {
+            let mut s = self.lock();
+            if s.rt.epoch == epoch {
+                s.station_unavailable("missing-station-tap");
+            }
             return Ok(());
+        }
+        if native && shared_channel {
+            self.hw.backup(&c)?;
+        }
+        {
+            let mut s = self.lock();
+            if s.rt.epoch != epoch {
+                return Ok(());
+            }
+            s.rt.card = Some(c.clone());
+            s.rt.vendor_returned = false;
         }
         if !(self.lock().rt.proxy_ready || (c.started && card::taken_by_our_proxy(&c))) {
             let inf = c.inf_path.rsplit(['\\', '/']).next().unwrap_or_default();
@@ -213,7 +285,10 @@ impl Supervisor {
             s.wifi_error = "a dedicated TAP-Windows adapter was not found".into()
         }
 
-        let ch = radio_backends::chip_channel_for(
+        let ch = if c.profile.is_rtl8851be() {
+            // Use 2.4 GHz unless the user explicitly pins the indoor channel.
+            rtl8851_channel(cfg.pin_channel)
+        } else { radio_backends::chip_channel_for(
             c.profile.chip,
             if cfg.pin_channel != 0 {
                 cfg.pin_channel
@@ -221,9 +296,13 @@ impl Supervisor {
                 requested
             },
             Some(&cfg.country),
-        );
+        ) };
         let mut start = RadioStart::new(c.profile.clone(), ch);
-        start.country = cfg.country;
+        start.country = if c.profile.is_rtl8851be() {
+            cfg.country.to_ascii_uppercase()
+        } else {
+            cfg.country
+        };
         start.sta_conf = sta;
         start.aggregate = true;
         start.fast_unlock = cfg.fast_unlock;
@@ -275,7 +354,7 @@ impl Supervisor {
             (
                 s.channel,
                 s.rt.he,
-                s.traits().single_stream,
+                s.traits().single_stream || s.rt.card.as_ref().is_some_and(|c| c.profile.is_rtl8851be()),
                 s.config.stable_awdl_address,
                 s.rt.generation,
             )

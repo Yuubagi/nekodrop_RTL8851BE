@@ -393,6 +393,9 @@ pub fn chip_channel_for(chip: ChipKind, channel: i32, country: Option<&str>) -> 
 
 /// The experimental Settings options a card's radio (or `awdld` beside it) acts on.
 pub fn supported_options(profile: &AdapterProfile) -> RadioOptions {
+    if profile.is_rtl8851be() {
+        return RadioOptions::NONE;
+    }
     let caps = &profile.capabilities;
     match profile.chip {
         ChipKind::Iwx => {
@@ -435,6 +438,10 @@ pub fn supported_options(profile: &AdapterProfile) -> RadioOptions {
 fn adapt_start(start: &RadioStart) -> RadioStart {
     let mut s = start.clone();
     s.width = start.effective_width();
+    if s.profile.is_rtl8851be() {
+        s.width = 20;
+        s.awdl_he80_off = true;
+    }
     match s.profile.chip {
         ChipKind::Iwx
             // AX201 SoF/HR2 (docs/AX201-SOF.md): 5 GHz at 20 MHz, without HE80. Sending
@@ -541,6 +548,13 @@ pub fn build_radio_launch(start: &RadioStart) -> RadioLaunch {
             );
         }
         ChipKind::Rtw89 => {
+            if adapted.profile.is_rtl8851be() {
+                args.push("--rtl8851be".to_string());
+                if let Some(sta) = &adapted.sta_conf {
+                    args.push("--sta-config".to_string());
+                    args.push(sta.clone());
+                }
+            }
             if let Some(c) = adapted.firmware_country() {
                 args.push("--country".to_string());
                 args.push(c.to_string());
@@ -1075,6 +1089,16 @@ mod tests {
             "nekodrop-radio-rtl.exe",
             &["149", "--width", "80"],
         );
+
+        let rtl8851be = match_active(r"PCI\VEN_10EC&DEV_B851&SUBSYS_E100105B&REV_00\4&1").unwrap();
+        assert_eq!(supported_options(&rtl8851be), RadioOptions::NONE);
+        let launch = plan(rtl8851be, 44, "JP", None, true, true, true, true, true, false);
+        assert_launch(
+            &launch,
+            "nekodrop-radio-rtw89.exe",
+            &["44", "--width", "20", "--rtl8851be", "--country", "JP"],
+        );
+        assert_eq!(launch.awdl_he80_override, Some(false));
 
         // RTL8922AE (Rtw89): passes --country only when not ZZ/00/empty
         let r89 = match_active(r"PCI\VEN_10EC&DEV_8922&SUBSYS_892210EC&REV_01\4&1").unwrap();

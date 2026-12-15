@@ -11,7 +11,7 @@
 
 namespace rtw89 {
 
-// The four PHY tables and the NCTL calibration program used by RTL8922AE.
+// PHY register tables and NCTL calibration programs.
 enum class ElmId : std::uint32_t {
   BbReg = 2,
   BbGain = 3,
@@ -37,6 +37,7 @@ struct ElmParseOptions {
   std::uint8_t rfe_type = 0;
   std::uint8_t cv = 0;
   std::uint16_t aid = 0;
+  bool require_radio_b = true; // RTL8851B has only path A.
 };
 
 struct ElmRegister {
@@ -87,7 +88,7 @@ struct ElmImage {
   [[nodiscard]] const ElmElement *selected_radio(std::size_t radio_index) const noexcept;
 };
 
-// Parse and select RTL8922AE PHY ELMs from an already parsed MFW image.  The
+// Parse and select PHY ELMs from an already parsed MFW image.  The
 // raw register vectors are copied from FirmwareImage so the result remains
 // independent of any later image lifetime or mutation.
 [[nodiscard]] ElmError parse_elm(const FirmwareImage &image,

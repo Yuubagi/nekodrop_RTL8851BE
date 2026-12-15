@@ -20,6 +20,7 @@ struct WifiAddresses {
 };
 
 std::optional<WifiAddresses> wifi_addresses(std::span<const uint8_t> frame);
+bool is_awdl_action(std::span<const uint8_t> frame);
 
 struct VhtRxCapabilities {
     // VHT MCS map: two bits per receive spatial stream. Values 0, 1, and 2

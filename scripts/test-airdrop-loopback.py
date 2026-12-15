@@ -4,7 +4,8 @@
 
 Starts two engines in --loopback mode on ::1: one receives (--take-all), the
 other finds it as a fixed peer, sends a small file, a 3 MB file with a
-non-ASCII name and a FileIcon preview, then a link. Every file must arrive with
+non-ASCII name and a FileIcon preview, then a link. The receiver sends a file
+back without restarting either engine. Every file must arrive with
 the same SHA-256. Needs IPv6 loopback (any Windows install has it).
 
     python scripts/test-airdrop-loopback.py [path\\to\\nekodrop-airdrop.exe]
@@ -90,7 +91,7 @@ def sha(path):
 
 
 def main():
-    exe = find_exe()
+    exe = find_exe().resolve()
     work = Path(tempfile.mkdtemp(prefix='nekodrop-airdrop-loopback-'))
     inbox, outbox = work / 'inbox', work / 'outbox'
     inbox.mkdir()
@@ -102,6 +103,7 @@ def main():
     icon = base64.b64encode(b'\xff\xd8\xff\xe0' + os.urandom(2000)).decode()
 
     receiver = Engine(exe, 'receiver', ['--loopback', '--take-all', '--name', 'Loopback Receiver',
+                                        '--peer', f'[::1]:{PORT + 1}',
                                         '--port', str(PORT), '--outdir', str(inbox), '--keys', str(work / 'keys-r')], work)
     sender = None
     ok = False
@@ -109,7 +111,7 @@ def main():
         receiver.wait(lambda e: e.get('event') == 'ready', 'ready')
         receiver.wait(lambda e: e.get('event') == 'receiving' and e.get('on'), 'receiving on')
         print(f'receiver listening on [::1]:{PORT}')
-        sender = Engine(exe, 'sender', ['--loopback', '--name', 'Loopback Sender', '--port', str(PORT + 1),
+        sender = Engine(exe, 'sender', ['--loopback', '--take-all', '--name', 'Loopback Sender', '--port', str(PORT + 1),
                                         '--peer', f'[::1]:{PORT}', '--outdir', str(outbox), '--keys', str(work / 'keys-s')], work)
         sender.wait(lambda e: e.get('event') == 'ready', 'ready')
         sender.do(do='look', on=True)
@@ -133,6 +135,19 @@ def main():
         sender.do(do='send', id='t3', peer=peer['id'], urls=['https://example.com/nekodrop'])
         sender.wait(lambda e: e.get('event') == 'send' and e.get('id') == 't3' and e.get('state') == 'sent', 'link sent')
         print('link sent')
+        sender.do(do='look', on=False)
+        receiver.do(do='look', on=True)
+        other = receiver.wait(lambda e: e.get('event') == 'peer' and e.get('name') == 'Loopback Sender',
+                              'reverse peer')
+        reply = inbox / 'reply.bin'
+        reply.write_bytes(os.urandom(128 * 1024))
+        receiver.do(do='send', id='reverse', peer=other['id'], files=[str(reply)])
+        receiver.wait(lambda e: e.get('event') == 'send' and e.get('id') == 'reverse'
+                      and e.get('state') == 'sent', 'reverse sent')
+        stored = sender.wait(lambda e: e.get('event') == 'stored', 'reverse stored')
+        if len(stored['names']) != 1 or sha(Path(stored['folder']) / stored['names'][0]) != sha(reply):
+            raise SystemExit('reverse transfer mismatch')
+        print('reverse transfer arrived intact')
         ok = True
     finally:
         for e in (sender, receiver):

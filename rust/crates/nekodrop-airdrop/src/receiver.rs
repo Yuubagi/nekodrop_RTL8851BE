@@ -429,6 +429,7 @@ async fn serve_tls(
     incoming: Arc<Incoming>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
+    let connected_at = Instant::now();
     let tls = tokio::select! {
         r = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)) => match r {
             Ok(Ok(s)) => s,
@@ -443,6 +444,7 @@ async fn serve_tls(
         },
         _ = stop_rx.changed() => return,
     };
+    log::debug!("TLS ready for [{peer_ip}]:{peer_port} after {} ms", connected_at.elapsed().as_millis());
 
     let mut conn = Conn::new(tls);
     let mut accepted: Option<Arc<Accepted>> = None;
@@ -477,6 +479,8 @@ async fn serve_tls(
                 }
             }
             "POST" if path == "/Discover" || path == "/Ask" => {
+                let request_at = Instant::now();
+                log::debug!("{path} headers from [{peer_ip}]:{peer_port} after {} ms", connected_at.elapsed().as_millis());
                 if head.header("Expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
                     && (conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err() || conn.flush().await.is_err())
                 {
@@ -489,6 +493,7 @@ async fn serve_tls(
                         break;
                     }
                 };
+                log::debug!("{path} body from [{peer_ip}]:{peer_port} after {} ms", connected_at.elapsed().as_millis());
                 let dict = plist::from_bytes::<PlistValue>(&body)
                     .ok()
                     .and_then(|v| v.into_dictionary())
@@ -501,8 +506,15 @@ async fn serve_tls(
                 if path == "/Discover" {
                     let sc = if identity::is_contact(sender_record) { 200 } else { 100 };
                     let reply = identity_plist(&settings, Some(sc));
-                    if answer(&mut conn, &reply, false).await.is_err() {
-                        break;
+                    match answer(&mut conn, &reply, false).await {
+                        Ok(()) => log::debug!(
+                            "/Discover response flushed for [{peer_ip}]:{peer_port} after {} ms ({} ms since headers)",
+                            connected_at.elapsed().as_millis(), request_at.elapsed().as_millis()
+                        ),
+                        Err(e) => {
+                            log::debug!("/Discover response failed for [{peer_ip}]:{peer_port}: {e}");
+                            break;
+                        }
                     }
                 } else {
                     let keep = handle_ask(&mut conn, &dict, &peer_ip, &mut accepted, &settings, &incoming, &mut stop_rx).await;
@@ -905,6 +917,22 @@ async fn handle_upload<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
     };
 
+    let mut headers = vec![("Content-Length", "0".into())];
+    if !ended {
+        headers.push(("Connection", "close".into()));
+    }
+    // A client reacting to the stored event may tear down the radio link.
+    // Flush the final response before notifying it that the files are saved.
+    let response_sent = match conn.respond(200, &headers, &[]).await {
+        Ok(()) => {
+            log::debug!("upload {tid}: final HTTP 200 flushed");
+            true
+        }
+        Err(error) => {
+            log::warn!("upload {tid}: could not flush final HTTP 200: {error}");
+            false
+        }
+    };
     let names_list: Vec<&str> = stored.iter().map(|s| s.name.as_str()).collect();
     log::info!("upload {tid}: stored {}", names_list.join(", "));
     if !acc.links_stored.load(Ordering::Acquire) {
@@ -913,14 +941,7 @@ async fn handle_upload<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         log::info!("upload {tid}: sidecar file(s) accepted after mixed link ask: {}", names_list.join(", "));
     }
 
-    let mut headers = vec![("Content-Length", "0".into())];
-    if !ended {
-        headers.push(("Connection", "close".into()));
-    }
-    if conn.respond(200, &headers, &[]).await.is_err() {
-        return false;
-    }
-    ended
+    ended && response_sent
 }
 
 async fn fill_or_abort<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(

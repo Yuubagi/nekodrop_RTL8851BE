@@ -73,9 +73,7 @@ std::optional<uint8_t> contiguous_vht_streams(uint16_t rx_mcs_map) {
 
 template <typename Handler>
 bool walk_awdl_tlvs(std::span<const uint8_t> frame, Handler&& handler) {
-    if (frame.size() < kAwdlTlvOffset || frame[0] != kAwdlActionFrameControl ||
-        !std::equal(kAwdlActionSignature.begin(), kAwdlActionSignature.end(),
-                    frame.begin() + kWifiHeaderLength))
+    if (!is_awdl_action(frame))
         return false;
 
     size_t offset = kAwdlTlvOffset;
@@ -95,6 +93,11 @@ bool walk_awdl_tlvs(std::span<const uint8_t> frame, Handler&& handler) {
 }
 
 } // namespace
+
+bool is_awdl_action(std::span<const uint8_t> frame) {
+    return frame.size() >= kAwdlTlvOffset && frame[0] == kAwdlActionFrameControl &&
+           std::equal(kAwdlActionSignature.begin(), kAwdlActionSignature.end(), frame.begin() + kWifiHeaderLength);
+}
 
 std::optional<std::span<const uint8_t>> rpq_report_payload(std::span<const uint8_t> buffer,
                                                            uint32_t bd_info) {

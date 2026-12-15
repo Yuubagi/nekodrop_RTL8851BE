@@ -50,6 +50,52 @@ enum class RxPktType : uint8_t {
   Fwdl = 14,
 };
 
+struct AxRxCamMatch {
+  std::uint8_t address_index;
+  std::uint8_t mac_id;
+};
+
+struct AxRxPacket {
+  RxPktType type;
+  std::span<const uint8_t> payload;
+  bool crc_or_icv_error;
+  bool addr1_match;
+  std::optional<AxRxCamMatch> cam_match;
+};
+
+// AX PCIe receive buffer: four-byte RXBD info followed by the AX RXD.
+inline std::optional<AxRxPacket> parse_ax_rx_packet(std::span<const uint8_t> buffer) {
+  constexpr size_t kRxbdInfoSize = 4;
+  constexpr uint32_t kSingleSegment = 0xc000;
+  if (buffer.size() < 20) return std::nullopt;
+  const auto info = read_le32(buffer.data());
+  const size_t written = info & 0x3fff;
+  if ((info & kSingleSegment) != kSingleSegment || written > buffer.size()) return std::nullopt;
+  const auto desc = read_le32(buffer.data() + kRxbdInfoSize);
+  const auto type = static_cast<RxPktType>((desc >> 24) & 0xf);
+  const size_t length = desc & 0x3fff;
+  const size_t desc_size = (desc >> 31) ? 32 : 16;
+  const size_t offset = kRxbdInfoSize + desc_size + ((desc >> 14) & 3) * 2 + ((desc >> 28) & 7) * 8;
+  if (offset > written || length > written - offset) return std::nullopt;
+  const auto flags = read_le32(buffer.data() + kRxbdInfoSize + 12);
+  std::optional<AxRxCamMatch> match;
+  if (type == RxPktType::Wifi && desc_size == 32) {
+    // AX RXD word 5 identifies the matched role only when ADDR_CAM_VLD is set.
+    const auto cam = read_le32(buffer.data() + kRxbdInfoSize + 20);
+    if (cam & (1u << 28)) {
+      match = AxRxCamMatch{static_cast<uint8_t>((cam >> 8) & 0xff),
+                           static_cast<uint8_t>((cam >> 16) & 0xff)};
+    }
+  }
+  return AxRxPacket{type, buffer.subspan(offset, length), (flags & 0x600) != 0, (flags & 1) != 0, match};
+}
+
+inline std::span<const uint8_t> ax_c2h_payload(std::span<const uint8_t> buffer) {
+  const auto packet = parse_ax_rx_packet(buffer);
+  if (!packet || packet->type != RxPktType::C2h) return {};
+  return packet->payload;
+}
+
 /* enum rtw89_tx_channel (txrx.h) */
 enum class TxChannel : uint8_t {
   Ach0 = 0,
@@ -590,6 +636,71 @@ inline RxDescInfo query_rxdesc_v2(const uint8_t *data, uint32_t data_offset = 0)
     d.rssi = static_cast<uint16_t>(bits_get(rpt.dword0, kBeRxdPhyRssiMask, 0));
   }
   return d;
+}
+
+/* RTL8851BE uses the AX TXWD body on PCIe channel 12 for both the FWDL
+ * header command and its raw firmware chunks. See rtw8851b_chip_ops and
+ * rtw89_core_tx_update_h2c_info() in Linux rtw89. */
+inline constexpr size_t kAxFwTxDescSize = 6 * sizeof(uint32_t);
+
+inline bool fill_txdesc_fwcmd_ax(size_t payload_size, bool fw_dl, std::span<uint8_t> txdesc) {
+  constexpr size_t kMaxPacketSize = 0x3fff;
+  constexpr uint32_t kFwDownload = 1u << 20;
+  constexpr uint32_t kH2cChannel = static_cast<uint32_t>(TxChannel::Ch12FwCmd) << 16;
+  if (payload_size == 0 || payload_size > kMaxPacketSize || txdesc.size() < kAxFwTxDescSize) {
+    return false;
+  }
+  const std::array<uint32_t, 6> words{
+      kH2cChannel | (fw_dl ? kFwDownload : 0u), 0, static_cast<uint32_t>(payload_size)};
+  std::memcpy(txdesc.data(), words.data(), sizeof(words));
+  return true;
+}
+
+// AX non-V1 PCIe management WD page: body, extended TX info, WP sequence
+// and a single 32-bit address-info entry for the MPDU.
+inline constexpr size_t kAxFrameWdSize = 64;
+
+inline bool fill_ax_frame_wd(std::span<uint8_t> wd, std::uint64_t payload_dma, size_t payload_size,
+                             std::uint16_t page_sequence, std::uint8_t mac_id, std::uint16_t rate,
+                             TxQsel queue, std::uint8_t header_size = 0, std::uint16_t mac_sequence = 0) {
+  if (wd.size() < kAxFrameWdSize || (payload_dma >> 32) || payload_size < 24 || payload_size > 0x3fff ||
+      page_sequence > 0x7fff || mac_id > 0x7f || rate > 0x1ff || header_size > 62 || (header_size & 1) ||
+      mac_sequence > 0xfff || (queue != TxQsel::B0Mgmt && queue != TxQsel::Be0)) return false;
+  constexpr uint32_t kWdInfo = 1u << 22;
+  constexpr uint32_t kWdPage = 1u << 7;
+  constexpr uint32_t kManagementSequence = (1u << 2) | 1u;
+  constexpr uint32_t kUseRate = 1u << 30;
+  constexpr uint32_t kDisableFallback = 1u << 10;
+  const auto length = static_cast<uint32_t>(payload_size);
+  const bool management = queue == TxQsel::B0Mgmt;
+  const auto channel = management ? TxChannel::Ch8MgmtB0 : TxChannel::Ach0;
+  const std::array<uint32_t, kAxFrameWdSize / 4> words{
+      kWdInfo | (static_cast<uint32_t>(channel) << 16) | (uint32_t{header_size / 2u} << 11) |
+          kWdPage | (management ? kManagementSequence : 0u),
+      1u << 26,
+      (uint32_t{mac_id} << 24) | (static_cast<uint32_t>(queue) << 17) | length,
+      mac_sequence, 0, 0,
+      kUseRate | (uint32_t{rate} << 16) | kDisableFallback,
+      0, 0, 0, 0, 0,
+      0x8000u | page_sequence, 0,
+      0x80010000u | length, static_cast<uint32_t>(payload_dma)};
+  std::memcpy(wd.data(), words.data(), sizeof(words));
+  return true;
+}
+
+struct AxTxRelease {
+  std::uint16_t sequence;
+  TxQsel queue;
+  std::uint8_t status;
+};
+
+inline std::optional<AxTxRelease> parse_ax_tx_release(std::span<const uint8_t> entry) {
+  if (entry.size() < sizeof(uint32_t)) return std::nullopt;
+  const auto value = read_le32(entry.data());
+  if (value & (1u << 31)) return std::nullopt;
+  return AxTxRelease{static_cast<uint16_t>((value >> 16) & 0x7fff),
+                     static_cast<TxQsel>((value >> 8) & 0x1f),
+                     static_cast<uint8_t>((value >> 13) & 7)};
 }
 
 /* Matches rtw89_core_fill_txdesc_fwcmd_v2() in core.c */

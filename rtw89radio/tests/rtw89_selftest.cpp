@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0-only
-// Offline RTL8922AE firmware, DMA, monitor RX, and PHY table self-test.
+// Offline RTL8922AE radio and RTL8851BE bring-up self-tests.
 #include "../src/rtw8922a.h"
+#include "../src/rtw8851be_efuse.h"
+#include "../src/rtw8851be_schedule.h"
+#include "../src/rtw8851be_station_ccmp.h"
 #include "../src/rtw89_awdl_ba.h"
 #include "../src/rtw89_elm.h"
 #include "../src/rtw89_fw.h"
@@ -12,12 +15,14 @@
 #include "../src/rtw89_rfk.h"
 #include "../src/rtw89_txrx.h"
 #include "rx_ba_reorder.h"
+#include "coex_plan.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <initializer_list>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -1146,6 +1151,34 @@ int run_hardware_packing_selftest(const std::filesystem::path &directory) {
               std::ranges::equal(std::span(cam).subspan(22), std::span(updated_cam).subspan(22)) &&
               std::ranges::equal(rtw89::kAwdlBssid, std::span(updated_cam).subspan(54, 6)),
           "AWDL identity installs an ad-hoc CAM with the client MAC and full BSSID match");
+    const auto ax_awdl = rtw89::mac::build_ax_addr_cam_v0_h2c(
+        assigned, rtw89::kAwdlBssid, NetType::AdHoc, 0, true);
+    auto original_ax_awdl = updated_cam;
+    original_ax_awdl[6] = 0x40;
+    original_ax_awdl[38] = 0;
+    check(ax_awdl == original_ax_awdl, "AX AWDL keeps the existing full CAM payload");
+    constexpr rtw89::MacAddress station_ap{0x02, 0x20, 0x30, 0x40, 0x50, 0x60};
+    const auto ax_station = rtw89::mac::build_ax_addr_cam_v0_h2c(
+        assigned, station_ap, NetType::Infrastructure, 0xc123, true);
+    const auto ax_disconnected = rtw89::mac::build_ax_addr_cam_v0_h2c(
+        assigned, station_ap, NetType::Infrastructure, 0, false);
+    check(ax_awdl[4] == 0 && ax_awdl[32] == 0 && ax_awdl[48] == 0 &&
+              ax_station[4] == 1 && ax_station[6] == 0x40 && ax_station[8] == 5 &&
+              ax_station[12] == 1 && ax_station[32] == 1 && ax_station[48] == 1 &&
+              rtw89::read_le32(ax_station.data() + 36) == 0x123 &&
+              std::ranges::equal(station_ap, std::span(ax_station).subspan(22, 6)) &&
+              std::ranges::equal(station_ap, std::span(ax_station).subspan(54, 6)),
+          "AX infrastructure station uses independent address and BSSID slots and its association ID");
+    check(ax_disconnected[4] == 1 && ax_disconnected[48] == 1 &&
+              !(ax_disconnected[8] & 1u) && !(ax_disconnected[52] & 1u),
+          "AX infrastructure disconnect invalidates only the station entries");
+    const auto ax_join = rtw89::mac::build_join_info_ax_h2c(1, false, NetType::Infrastructure);
+    const auto ax_leave = rtw89::mac::build_join_info_ax_h2c(1, true, NetType::Infrastructure);
+    const auto ax_role = rtw89::mac::build_role_maintain_h2c(1, false, NetType::Infrastructure);
+    check(rtw89::read_le32(ax_join.data()) == 0x06000001 &&
+              rtw89::read_le32(ax_leave.data()) == 0x06000101 &&
+              rtw89::read_le32(ax_role.data()) == 0x00002001,
+          "AX infrastructure uses one-word join and role commands for station MAC ID 1");
     constexpr rtw89::MacAddress ba_peer{0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
     const auto ba_cam = rtw89::mac::build_peer_addr_cam_v0_h2c(assigned, ba_peer, rtw89::kAwdlBssid, true);
     const auto drop_cam = rtw89::mac::build_peer_addr_cam_v0_h2c(assigned, ba_peer, rtw89::kAwdlBssid, false);
@@ -1753,9 +1786,298 @@ int run_hardware_packing_selftest(const std::filesystem::path &directory) {
   return failures == 0 ? 0 : 1;
 }
 
+int run_rtl8851be_bringup_selftest(const std::filesystem::path &directory) {
+  using namespace rtw89;
+  int failures = 0;
+  const auto check = [&failures](bool result, std::string_view name) {
+    std::cout << (result ? "ok   " : "FAIL ") << name << '\n';
+    if (!result) ++failures;
+  };
+
+  // A single-segment AX C2H with a long RXD, one shift unit, and one driver-info unit.
+  std::array<uint8_t, 58> c2h_buffer{58, 0xc0, 0, 0, 12, 0x40, 0, 0x9a};
+  c2h_buffer[46] = 1;
+  const auto c2h = ax_c2h_payload(c2h_buffer);
+  check(c2h.size() == 12 && c2h[0] == 1, "AX RXBD locates the C2H payload after RXD metadata");
+  check(ax_c2h_payload(std::span(c2h_buffer).first(57)).empty(), "AX RXBD rejects truncated DMA data");
+  c2h_buffer[4] = 13;
+  check(ax_c2h_payload(c2h_buffer).empty(), "AX RXD rejects lengths beyond the written buffer");
+  c2h_buffer[4] = 12;
+  c2h_buffer[1] = 0x80;
+  check(ax_c2h_payload(c2h_buffer).empty(), "AX RXBD rejects incomplete C2H segments");
+  std::array<std::uint8_t, 44> beacon{44, 0xc0, 0, 0, 24};
+  beacon[20] = 0x80;
+  const auto ax_frame = parse_ax_rx_packet(beacon);
+  check(ax_frame && ax_frame->type == RxPktType::Wifi && ax_frame->payload.size() == 24 &&
+        ax_frame->payload.front() == 0x80 && !ax_frame->crc_or_icv_error && !ax_frame->cam_match,
+        "AX RXBD extracts the 802.11 frame and CRC status from a short RX descriptor");
+  beacon[17] = 2;
+  const auto bad_fcs = parse_ax_rx_packet(beacon);
+  check(bad_fcs && bad_fcs->crc_or_icv_error, "AX RX descriptor reports a hardware CRC error");
+  std::array<uint8_t, 60> station_rx{60, 0xc0, 0, 0, 24, 0, 0, 0x80};
+  station_rx[25] = 1;    // Address CAM entry.
+  station_rx[26] = 1;    // MAC ID.
+  station_rx[27] = 0x10; // ADDR_CAM_VLD.
+  station_rx[36] = 0x08;
+  const auto station_match = parse_ax_rx_packet(station_rx);
+  check(station_match && station_match->cam_match && station_match->cam_match->address_index == 1 &&
+            station_match->cam_match->mac_id == 1 && station_match->payload.front() == 0x08,
+        "AX long RX descriptor identifies the infrastructure role");
+  station_rx[27] = 0;
+  const auto unmatched = parse_ax_rx_packet(station_rx);
+  check(unmatched && !unmatched->cam_match, "AX ignores CAM indices for an unmatched frame");
+  awdl_sched::PeerSyncInfo phone{};
+  phone.awCounter = 32;
+  phone.awPeriodTU = 16;
+  phone.downCounterTU = 40;
+  phone.channels[8] = 6;
+  phone.channels[9] = 44;
+  awdl_sched::PeerSchedule peer{};
+  peer.note(phone, 1000000, 6);
+  const auto target_start = peer.anchorEndUS - peer.eawUS;
+  check(ax_peer_schedule_usable(peer, 4000000) && !ax_peer_schedule_usable(peer, 7000000) &&
+            ax_peer_window(peer, target_start - 3000, false) &&
+            !ax_peer_window(peer, target_start - 3000, true) &&
+            ax_peer_window(peer, target_start + 6000, true) &&
+            !ax_peer_window(peer, peer.anchorEndUS - 2000, true) &&
+            !ax_peer_window(peer, peer.anchorEndUS + 6000, false),
+        "AX retunes ahead of the phone's slot and sends only within its guard intervals");
+  awdl_sched::PeerSchedule indoor_peer{};
+  indoor_peer.note(phone, 1000000, 44);
+  const auto indoor_start = indoor_peer.anchorEndUS;
+  check(ax_peer_window(indoor_peer, indoor_start - 35000, false, kAxCrossBandRetuneLeadUs) &&
+            !ax_peer_window(indoor_peer, indoor_start - 43000, false, kAxCrossBandRetuneLeadUs) &&
+            !ax_peer_window(indoor_peer, indoor_start - 35000, false) &&
+            !ax_peer_window(indoor_peer, indoor_start - 35000, true, kAxCrossBandRetuneLeadUs) &&
+            ax_peer_window(indoor_peer, indoor_start + 6000, true),
+        "AX can start a cross-band retune earlier while preserving the AWDL transmit window");
+  const auto router = ax_router_entries(peer, 8, 3);
+  check(router[3] == 0 && std::count(router.begin(), router.end(), uint8_t{0}) == 1,
+        "AX advertises the phone's channel-6 window on our own AWDL counter");
+  std::vector<uint8_t> sync_mpdu(40, 0);
+  sync_mpdu.insert(sync_mpdu.end(), {4, 31, 0});
+  std::array<uint8_t, 31> timing{};
+  timing[1] = 40;
+  timing[5] = 16;
+  timing[27] = 4;
+  timing[29] = 32;
+  sync_mpdu.insert(sync_mpdu.end(), timing.begin(), timing.end());
+  sync_mpdu.insert(sync_mpdu.end(), {18, 38, 0, 15, 3, 0, 3, 255, 255});
+  for (const auto ch : phone.channels) {
+    if (ch == 0) sync_mpdu.insert(sync_mpdu.end(), {255, 255});
+    else sync_mpdu.insert(sync_mpdu.end(), {ch, awdl_plan::operating_class20(ch)});
+  }
+  sync_mpdu.insert(sync_mpdu.end(), {0xcc, 0xff, 0xff, 0xcc});
+  awdl_sched::PeerSyncInfo captured{};
+  const auto no_fcs = radiotap::strip_fcs(sync_mpdu, true);
+  check(!awdl_sched::peerSyncFromAction(sync_mpdu.data(), sync_mpdu.size(), &captured) &&
+            awdl_sched::peerSyncFromAction(no_fcs.data(), no_fcs.size(), &captured) &&
+            captured.channels[8] == 6,
+        "AX strips the RX FCS before parsing the iPhone's AWDL sync TLVs");
+
+  Rtl8851beStationCcmp station_ccmp;
+  const std::array<uint8_t, 16> ptk{1, 2, 3, 4}, gtk{5, 6, 7, 8};
+  ccmp::Key ap_key;
+  const std::array<uint8_t, 30> ap_data{
+      0x08, 0x02, 0, 0, 2, 1, 2, 3, 4, 5, 2, 6, 7, 8, 9, 10, 2, 11, 12, 13, 14, 15,
+      0, 0, 0xaa, 0xaa, 3, 0, 0, 0};
+  std::vector<uint8_t> sealed, recovered;
+  check(station_ccmp.install(false, 0, ptk.data()) && ap_key.set(ptk.data()) &&
+            ap_key.seal(ap_data.data(), ap_data.size(), 1, 0, sealed) &&
+            station_ccmp.open(sealed, recovered) && recovered.size() == ap_data.size() + ccmp::kHeaderLen &&
+            std::ranges::equal(std::span(ap_data).subspan(24),
+                               std::span(recovered).subspan(24 + ccmp::kHeaderLen)),
+        "AX station authenticates and opens WPA2 pairwise data");
+  check(!station_ccmp.open(sealed, recovered) && station_ccmp.install(false, 0, ptk.data()) &&
+            !station_ccmp.open(sealed, recovered),
+        "AX station rejects a repeated packet number even after reinstalling the same key");
+  check(ap_key.seal(ap_data.data(), ap_data.size(), 2, 0, sealed),
+        "CCMP fixture builds the next authenticated AP packet");
+  auto invalid_mic = sealed;
+  invalid_mic.back() ^= 1;
+  check(!station_ccmp.open(invalid_mic, recovered) && station_ccmp.open(sealed, recovered),
+        "AX station updates the receive counter only after authenticating the MIC");
+  check(ap_key.seal(ap_data.data(), ap_data.size(), 3, 0, sealed),
+        "CCMP fixture builds a new frame for AX RX DMA");
+  constexpr size_t ax_rx_header = 20;
+  const auto dma_length = ax_rx_header + sealed.size() + 4;
+  std::vector<uint8_t> dma(dma_length, 0);
+  dma[0] = static_cast<uint8_t>(dma_length);
+  dma[1] = 0xc0;
+  dma[4] = static_cast<uint8_t>(sealed.size() + 4);
+  std::ranges::copy(sealed, dma.begin() + ax_rx_header);
+  const auto with_fcs = parse_ax_rx_packet(dma);
+  check(with_fcs && !station_ccmp.open(with_fcs->payload, recovered) &&
+            station_ccmp.open(radiotap::strip_fcs(with_fcs->payload, true), recovered),
+        "AX DMA appends a four-byte FCS that must be removed before CCMP authentication");
+  auto group_data = ap_data;
+  group_data[4] = 255;
+  check(station_ccmp.install(true, 1, gtk.data(), 9) && ap_key.set(gtk.data()) &&
+            ap_key.seal(group_data.data(), group_data.size(), 9, 1, sealed) &&
+            !station_ccmp.open(sealed, recovered) &&
+            ap_key.seal(group_data.data(), group_data.size(), 10, 1, sealed) &&
+            station_ccmp.open(sealed, recovered),
+        "AX station applies the authenticated initial group receive counter");
+  check(station_ccmp.seal(ap_data, sealed) && ccmp::packet_number(sealed.data() + 24) == 1 &&
+            station_ccmp.install(false, 0, ptk.data()) && station_ccmp.seal(ap_data, sealed) &&
+            ccmp::packet_number(sealed.data() + 24) == 2,
+        "AX station preserves its transmit packet number when the same pairwise key is reinstalled");
+  station_ccmp.clear();
+  check(!station_ccmp.seal(ap_data, sealed), "AX station removes its keys on disconnect");
+
+  for (const char *name : {"rtw8851b_fw.bin", "rtw8851b_fw-1.bin"}) {
+    for (std::uint8_t cv : std::array<std::uint8_t, 2>{0, 1}) {
+      FirmwareImage image;
+      std::string detail;
+      const auto error = load_firmware(directory / name, cv, image, &detail, FirmwareTarget::Rtl8851b);
+      check(error == FirmwareError::None, std::string(name) + " CV " + std::to_string(cv));
+      if (error != FirmwareError::None) {
+        std::cout << "     " << detail << '\n';
+        continue;
+      }
+      check(image.selected_cv == cv && image.mfw_entries[image.selected_mfw_entry].type == FirmwareType::NormalCe,
+            "select the RTL8851B Normal CE image for the given cut");
+      check(image.header_version == 0 && image.dynamic_header_length == 64 && image.header_length == 144 &&
+                image.sections.size() == 3 && image.part_size == kFwdlDefaultPartSize,
+            "v0 dynamic header and AX firmware packet length");
+      std::vector<std::uint8_t> packet;
+      check(build_fwdl_h2c_header(image, 0, packet, &detail) == FirmwareError::None && packet.size() == 88 &&
+                (packet[36] | (static_cast<unsigned>(packet[37]) << 8)) == kFwdlDefaultPartSize,
+            "FWDL H2C header omits the dynamic header and uses the AX packet length");
+      std::array<std::uint8_t, kAxFwTxDescSize> txwd{};
+      check(fill_txdesc_fwcmd_ax(packet.size(), false, txwd) && read_le32(txwd.data()) == 0x000c0000 &&
+                read_le32(txwd.data() + 8) == packet.size(),
+            "AX H2C command descriptor uses PCIe channel 12 and the command size");
+      constexpr std::array<std::uint8_t, kAxFwTxDescSize> kFullChunkTxwd{
+          0x00, 0x00, 0x1c, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe4, 0x07};
+      check(!image.chunks.empty() && fill_txdesc_fwcmd_ax(image.chunks.front().size, true, txwd) &&
+                txwd == kFullChunkTxwd,
+            "AX firmware chunk descriptor sets FW_DL and retains the exact payload size");
+
+      std::size_t transferred = 0;
+      for (const auto &chunk : image.chunks) {
+        if (chunk.size > image.part_size || image.bytes_at(chunk.payload_offset, chunk.size).size() != chunk.size) break;
+        transferred += chunk.size;
+      }
+      std::size_t payload = 0;
+      for (const auto &section : image.sections) {
+        if (!section.ignore) payload += section.payload_size;
+      }
+      check(transferred != 0 && transferred == payload, "FWDL chunks cover all downloadable sections");
+
+      auto malformed = image.bytes;
+      ++malformed[image.selected_offset + image.header_length - image.dynamic_header_length];
+      FirmwareImage rejected;
+      check(parse_firmware(malformed, cv, rejected, &detail, FirmwareTarget::Rtl8851b) == FirmwareError::BadFirmwareHeader,
+            "reject an inconsistent v0 dynamic header length");
+      check(parse_firmware(image.bytes, cv, rejected, &detail) == FirmwareError::NoMatchingFirmware,
+            "the RTL8922AE profile does not select an RTL8851BE CE image");
+    }
+  }
+
+  FirmwareImage selected;
+  std::string detail;
+  const auto error = select_rtl8851be_firmware(directory, 2, selected, &detail);
+  check(error == FirmwareError::None && selected.source.filename() == "rtw8851b_fw-1.bin" && selected.selected_cv == 1,
+        "RTL8851BE selects format 1 and the most recent compatible cut");
+  ElmImage rtl8851be_tables;
+  const auto table_status = parse_elm(selected, ElmParseOptions{2, 1, 0, false}, rtl8851be_tables, &detail);
+  const auto *radio = rtl8851be_tables.selected_radio(0);
+  check(table_status == ElmError::None && radio && radio->metadata.headline_target == 0x20001 &&
+        !radio->selected_entries.empty() && radio->selected_entries.back().address == 0xfe &&
+        radio->selected_entries.back().data == 0x28 && !rtl8851be_tables.selected_radio(1),
+        "select the single RF path A for board RFE 2 and chip cut 1");
+  if (table_status != ElmError::None) std::cout << "     " << detail << '\n';
+  check(parse_elm(selected, ElmParseOptions{2, 1, 0}, rtl8851be_tables, &detail) == ElmError::MissingElement,
+        "dual-path PHY parsing still requires radio B");
+  std::array<std::uint8_t, kAxFwTxDescSize> txwd{};
+  check(!fill_txdesc_fwcmd_ax(0, true, txwd) && !fill_txdesc_fwcmd_ax(0x4000, true, txwd) &&
+            !fill_txdesc_fwcmd_ax(16, false, std::span(txwd).first(kAxFwTxDescSize - 1)),
+        "AX firmware command descriptor rejects invalid packet or buffer lengths");
+  std::array<std::uint8_t, kAxFrameWdSize> mgmt_wd{};
+  check(fill_ax_frame_wd(mgmt_wd, 0x12345678u, 302, 1, 3, 4, TxQsel::B0Mgmt) &&
+            read_le32(mgmt_wd.data()) == 0x00480085u && read_le32(mgmt_wd.data() + 4) == 0x04000000u &&
+            read_le32(mgmt_wd.data() + 8) == 0x0324012eu && read_le32(mgmt_wd.data() + 24) == 0x40040400u &&
+            read_le32(mgmt_wd.data() + 48) == 0x00008001u &&
+            read_le32(mgmt_wd.data() + 56) == 0x8001012eu && read_le32(mgmt_wd.data() + 60) == 0x12345678u,
+        "AX management WD encodes queue, rate, page sequence and physical payload address");
+  check(!fill_ax_frame_wd(mgmt_wd, 1ull << 32, 302, 1, 3, 4, TxQsel::B0Mgmt) &&
+            !fill_ax_frame_wd(mgmt_wd, 0x12345678u, 23, 1, 3, 4, TxQsel::B0Mgmt),
+        "AX management WD rejects an unrepresentable address and short MPDU");
+  check(fill_ax_frame_wd(mgmt_wd, 0x12345678u, 116, 1, 0, 4, TxQsel::Be0, 24) &&
+            read_le32(mgmt_wd.data()) == 0x00406080u && read_le32(mgmt_wd.data() + 8) == 116,
+        "AX data WD uses the best-effort queue and a 24-byte MAC header");
+  std::array<std::uint8_t, 4> rpp{3, 0x52, 1, 0};
+  const auto release = parse_ax_tx_release(rpp);
+  check(release && release->sequence == 1 && release->queue == TxQsel::B0Mgmt && release->status == 2,
+        "AX release report decodes its page, queue and status");
+  rpp.back() = 0x80;
+  check(!parse_ax_tx_release(rpp) && !parse_ax_tx_release(std::span(rpp).first(3)),
+        "AX release reports reject polluted and truncated entries");
+  if (error != FirmwareError::None) std::cout << "     " << detail << '\n';
+
+  std::array<std::uint8_t, kRtl8851bePhysicalEfuseSize> efuse;
+  efuse.fill(0xff);
+  std::size_t offset = 4;
+  const auto record = [&](std::uint8_t block, std::uint8_t mask, std::initializer_list<std::uint8_t> data) {
+    efuse[offset++] = block >> 4;
+    efuse[offset++] = static_cast<std::uint8_t>((block << 4) | mask);
+    std::copy(data.begin(), data.end(), efuse.begin() + offset);
+    offset += data.size();
+  };
+  check(!decode_rtl8851be_efuse(efuse), "erased physical eFuse has no valid PCIe address");
+  record(0x80, 0x08, {0x02, 0x12, 0x34, 0x56, 0x78, 0x9a}); // logical 0x400
+  record(0x57, 0x0e, {0x12, 0x2a});                         // logical 0x2b8
+  record(0x59, 0x09, {0x03, 'J', 'P', 0xff});               // logical 0x2ca and 0x2cc
+  record(0x5a, 0x02, {0x21, 0xff, 0x70, 0xff, 0xb0, 0xff}); // logical 0x2d0, 0x2d4 and 0x2d6
+  record(0x42, 0x0e, {0xf9, 0x06});                         // logical 0x210
+  record(0x42, 0x07, {0x08, 0x02});                         // logical 0x216
+  record(0x44, 0x0d, {0x09, 0x0a});                         // logical 0x222
+  record(0x5a, 0x0b, {0x60, 0xff});                         // later record updates the OFDM gain
+  const auto calibration = decode_rtl8851be_efuse(efuse);
+  check(calibration && calibration->mac == std::array<std::uint8_t, 6>{2, 0x12, 0x34, 0x56, 0x78, 0x9a} &&
+            calibration->country == std::array<char, 2>{'J', 'P'} && calibration->channel_plan == 0x12 &&
+            calibration->crystal_capacitance == 0x2a && calibration->rfe_type == 3 && calibration->thermal == 0x21,
+        "decode PCIe address and board calibration fields from the AX eFuse records");
+  check(calibration && calibration->tssi_cck[0] == -7 && calibration->tssi_2ghz[0] == 8 &&
+            calibration->tssi_5ghz[0] == 9 && calibration->rx_gain[0] == -5 && calibration->rx_gain[1] == 6 &&
+            !calibration->rx_gain[2],
+        "decode signed TSSI and RX gain, honor updated words and preserve absent gain");
+  check(!decode_rtl8851be_efuse(std::span(efuse).first(efuse.size() - 1)),
+        "reject an incomplete physical eFuse dump");
+  // Fill the remaining record area with valid empty records, then require a
+  // data word where only a header fits before the trailing security bytes.
+  std::fill(efuse.begin() + offset, efuse.end() - 4, std::uint8_t{0x0f});
+  efuse[efuse.size() - 5] = 0x0e;
+  check(!decode_rtl8851be_efuse(efuse), "reject eFuse records whose payload reaches the security bytes");
+  std::array<std::uint8_t, kRtl8851bePhycapSize> phycap;
+  phycap.fill(0xff);
+  const auto erased_phycap = decode_rtl8851be_phycap(phycap);
+  check(erased_phycap && erased_phycap->tssi_trim == std::array<std::int8_t, 8>{} &&
+        !erased_phycap->thermal_trim && !erased_phycap->pa_bias_trim,
+        "erased PHY trim bytes preserve hardware defaults");
+  phycap[0x5d6 - kRtl8851bePhycapAddress] = 0xfc;
+  phycap[0x5d5 - kRtl8851bePhycapAddress] = 0x06;
+  phycap[0x5df - kRtl8851bePhycapAddress] = 0x12;
+  phycap[0x5de - kRtl8851bePhycapAddress] = 0x34;
+  phycap[0x5bb - kRtl8851bePhycapAddress] = 0x0b;
+  phycap[0x5af - kRtl8851bePhycapAddress] = 0xe7;
+  const auto trims = decode_rtl8851be_phycap(phycap);
+  check(trims && trims->tssi_trim[0] == -4 && trims->tssi_trim[1] == 6 &&
+        trims->thermal_trim == 0x12 && trims->pa_bias_trim == 0x34 &&
+        trims->gain_compensation[0] == -5 && !trims->gain_compensation[2] && trims->adc_td == 7,
+        "decode physical signed TSSI, gain compensation, and RF trim fields");
+  check(!decode_rtl8851be_phycap(std::span(phycap).first(phycap.size() - 1)), "reject a partial PHY trim bank");
+  std::cout << (failures == 0 ? "RTL8851BE bring-up selftest: PASS\n" : "RTL8851BE bring-up selftest: FAIL\n");
+  return failures == 0 ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
+  if (argc == 3 && std::string_view(argv[1]) == "--rtl8851be-fw-dir") {
+    return run_rtl8851be_bringup_selftest(argv[2]);
+  }
   std::filesystem::path directory = "third_party/linux-firmware-rtw8922a";
   for (int i = 1; i + 1 < argc; ++i) {
     if (std::string(argv[i]) == "--fw-dir") {

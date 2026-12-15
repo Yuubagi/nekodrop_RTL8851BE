@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rtw8922a.h"
+#include "rtw8851be_power.h"
 #include "rtw89_loopback_frame.h"
 #include "rtw89_mac_phy.h"
 #include "rtw89_probe_frame.h"
@@ -452,6 +453,105 @@ bool run_loopback(Rtw8922a& device, uint16_t rate, int rate_mbps,
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    const std::wstring_view ax_stage = argc > 1 ? argv[1] : L"";
+    if (argc == 2 && ax_stage == L"rtl8851be-dma-check") {
+        DmaPool pool;
+        std::string error;
+        if (!pool.init(32, rtw89::kRtl8851beDmaPages, error, 1ull << 32)) {
+            std::fprintf(stderr, "RTL8851BE DMA preflight: %s\n", error.c_str());
+            return 1;
+        }
+        for (unsigned page = 0; page < rtw89::kRtl8851beDmaPages; ++page) {
+            if (!pool.alloc_page()) {
+                std::fprintf(stderr, "RTL8851BE DMA preflight: could not allocate %u low pages.\n",
+                             rtw89::kRtl8851beDmaPages);
+                return 1;
+            }
+        }
+        std::printf("RTL8851BE DMA preflight: %u pages below 4 GiB available.\n", rtw89::kRtl8851beDmaPages);
+        return 0;
+    }
+    if ((argc == 2 && (ax_stage == L"rtl8851be-id" || ax_stage == L"rtl8851be-power" || ax_stage == L"rtl8851be-rom")) ||
+        (argc == 3 && (ax_stage == L"rtl8851be-firmware" || ax_stage == L"rtl8851be-jp-tx" ||
+                       ax_stage == L"rtl8851be-jp-radio-link" || ax_stage == L"rtl8851be-jp-indoor-radio-link"))) {
+        std::setvbuf(stdout, nullptr, _IONBF, 0);
+        RegProxy proxy;
+        std::string error;
+        if (!proxy.open(error, 0x10ec, 0xb851)) {
+            std::fprintf(stderr, "RTL8851BE proxy: %s\n", error.c_str());
+            return 1;
+        }
+        if (proxy.subsystem_id() != 0xe100105b || proxy.bar_len() < 0x10000) {
+            std::fputs("The attached board or BAR does not match this RTL8851BE probe.\n", stderr);
+            return 1;
+        }
+        // AX registers read by rtw89_read_chip_ver() and the power sequencer.
+        const auto sys_cfg = proxy.read32(0x00f0);
+        const auto sys_power = proxy.read32(0x0004);
+        if (proxy.failed() || sys_cfg == 0xffffffffu || sys_power == 0xffffffffu ||
+            sys_cfg == 0xeaeaeaeau || sys_power == 0xeaeaeaeau) {
+            std::fputs("The RTL8851BE register window did not respond.\n", stderr);
+            return 1;
+        }
+        std::printf("RTL8851BE 10ec:b851 subsystem=%08x BAR=%u SYS_CFG1=%08x cut=%u SYS_PW_CTRL=%08x\n",
+                    proxy.subsystem_id(), proxy.bar_len(), sys_cfg, (sys_cfg >> 12) & 0xf, sys_power);
+        if (ax_stage != L"rtl8851be-id") {
+            std::uint8_t cut = static_cast<std::uint8_t>((sys_cfg >> 12) & 0xf);
+            const bool powered = rtw89::rtl8851be_power_on(proxy, cut, error);
+            if (powered) std::printf("MAC power-on acknowledged. Cut=%u.\n", static_cast<unsigned>(cut));
+            std::optional<rtw89::Rtl8851beCalibration> calibration;
+            if (powered) {
+                std::puts("Reading board eFuse.");
+                calibration = rtw89::read_rtl8851be_calibration(proxy, error);
+                if (calibration) {
+                    std::printf("Read calibration. RFE=%u crystal=%u channel_plan=%u\n",
+                                static_cast<unsigned>(calibration->rfe_type),
+                                static_cast<unsigned>(calibration->crystal_capacitance),
+                                static_cast<unsigned>(calibration->channel_plan));
+                    std::printf("Read physical PHY trims. Thermal=%s PA bias=%s ADC TD=%u.\n",
+                                calibration->phycap.thermal_trim ? "programmed" : "unset",
+                                calibration->phycap.pa_bias_trim ? "programmed" : "unset",
+                                static_cast<unsigned>(calibration->phycap.adc_td));
+                }
+            }
+            bool passed = calibration.has_value();
+            if (!passed) {
+                std::fprintf(stderr, "%s\n", error.c_str());
+            }
+            if (powered && ax_stage == L"rtl8851be-rom") {
+                std::puts("Testing the WCPU download ROM with PCIe DMA stopped.");
+                const bool rom_ready = rtw89::rtl8851be_start_download_rom(proxy, error);
+                if (rom_ready) std::puts("WCPU download ROM acknowledged the H2C path.");
+                else std::fprintf(stderr, "%s\n", error.c_str());
+                passed = passed && rom_ready;
+            }
+            if (calibration && argc == 3) {
+                std::puts("Testing channel 12 PCIe firmware download.");
+                const auto run = ax_stage == L"rtl8851be-jp-indoor-radio-link" ? rtw89::Rtl8851beRun::JapanIndoorRadioLink :
+                    ax_stage == L"rtl8851be-jp-radio-link" ? rtw89::Rtl8851beRun::JapanRadioLink :
+                    ax_stage == L"rtl8851be-jp-tx" ? rtw89::Rtl8851beRun::JapanTx : rtw89::Rtl8851beRun::Diagnostics;
+                const bool fw_ready = rtw89::rtl8851be_download_firmware(
+                    proxy, cut, *calibration, argv[2], error, run);
+                if (fw_ready) {
+                    std::puts("WCPU initialized; SCC DMAC and station scheduler ready; RXQ acknowledged both commands.");
+                    std::puts("CMAC address CAM initialized; digital baseband verified, including the firmware table when present; PCIe DMA stopped.");
+                    std::puts("With format 1 firmware, RF path A was programmed and the NCTL and receive ADC settings verified.");
+                    std::puts("The format 1 RC and RX DC calibrations completed, and programmed factory trims read back.");
+                    std::puts("The format 1 RF synthesizer locked on the 5 GHz passive test channel at 20 MHz.");
+                    std::puts("RF front-end shutdown acknowledged.");
+                }
+                else std::fprintf(stderr, "%s\n", error.c_str());
+                passed = passed && fw_ready;
+            }
+            if (!rtw89::rtl8851be_power_off(proxy, cut, error)) {
+                std::fprintf(stderr, "%s\n", error.c_str());
+                return 1;
+            }
+            std::puts("MAC power-off acknowledged.");
+            return passed ? 0 : 1;
+        }
+        return 0;
+    }
     constexpr std::array steps{L"id", L"efuse", L"dma", L"fw", L"rx", L"tx", L"loopback"};
     constexpr std::array names{"nothing", "id", "efuse", "dma", "fw", "rx", "tx", "loopback"};
     constexpr std::array ofdm_rates{6, 9, 12, 18, 24, 36, 48, 54};
@@ -479,6 +579,9 @@ int wmain(int argc, wchar_t** argv) {
     std::filesystem::path log_path;
     const auto usage = [] {
         std::fputs("usage: rtw89probe [id|efuse|dma|fw|rx|tx] [--fw-dir DIR] [--log FILE]\n"
+                   "       rtw89probe rtl8851be-id|rtl8851be-power|rtl8851be-rom\n"
+                   "       rtw89probe rtl8851be-dma-check\n"
+                   "       rtw89probe rtl8851be-firmware FW_DIR\n"
                    "       rtw89probe rx [--ch N] [--width 20|40|80] [--sec N] [--fw-dir DIR] [--log FILE]\n"
                    "       rtw89probe tx [--ch N] [--width 20|40|80] [--count N]\n"
                    "                    [--bssid aa:bb:cc:dd:ee:ff [--qos-null | --ssid NAME]\n"

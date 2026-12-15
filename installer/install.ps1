@@ -50,6 +50,7 @@ if ($PSVersionTable.PSEdition -eq 'Desktop') {
 # The supported IDs are iwxradio/src/cards.h's kDeviceIds, the register
 # proxy's INF, report.ps1's, restore.ps1's and install.ps1's check: keep them in step.
 $SupportedIntelIds = @('43F0', 'A0F0', '02F0', '06F0', '34F0', '3DF0', '4DF0', '2723', '2725', '7A70', '7AF0', '51F0', '51F1', '54F0', '7F70', '7740', 'A840', '7E40', 'E440')
+$Rtl8851beBoardPattern = '^PCI\\VEN_10EC&DEV_B851&SUBSYS_E100105B&REV_00(?=\\|$)'
 # Known Wi-Fi chips, 'vendor:device' -> kind, name. Used to name the chip and to
 # find a card that has no driver (it is then no network adapter). Never used to
 # call a device wireless by its vendor alone: Intel and Realtek make Ethernet
@@ -125,6 +126,7 @@ $WifiKinds = @{
   'supported-mt7927' = @('supported by nekodrop (experimental, on-demand AirDrop; built-in MediaTek MT7927 backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers. Please post a diagnostic report in an issue whether it works or not.')
   'supported-rtl' = @('supported by nekodrop (on-demand AirDrop, built-in RTL8852BE/RTL8852CE backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers.')
   'supported-rtw89' = @('supported by nekodrop (on-demand AirDrop, built-in RTL8922AE backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers.')
+  'supported-rtl8851be' = @('supported by nekodrop (Silver, experimental on-demand RTL8851BE)', 'Verified on one E100105B rev 00 board in Japan. Channel 44 is for indoor use. Windows Wi-Fi is paused while AirDrop has the card.')
   'supported-rtl-usb' = @('supported by nekodrop (on-demand AirDrop, USB WinUSB backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the adapter only during AirDrop transfers.')
   'intel-fw'      = @('not supported: its firmware is not shipped upstream', 'nekodrop runs the Intel cards whose firmware ForbiddenItlwm ships (API 68); this one has none there.')
   'intel-be-exp'  = @('supported by nekodrop (experimental, Concurrent Wi-Fi beside AirDrop or on-demand)', 'Joins Wi-Fi beside AirDrop or runs on demand while Windows keeps Wi-Fi. Please post a diagnostic report in an issue whether it works or not.')
@@ -166,7 +168,8 @@ function Classify-WifiCard([string]$InstanceId, [string]$FriendlyName = '') {
   elseif ($bus -eq 'PCI' -and $vendor) {
     $key = $vendor + ':' + $device
     # 8086:7740 carries AX203, AX211 or a Wi-Fi 7 module; Intel's driver names it (#30).
-    if ($vendor -eq '8086' -and $device -eq '7740' -and $FriendlyName -match '(?i)Wi-?Fi 7|\bBE2\d\d\b') { $kind = 'intel-be'; $chip = 'Intel Wi-Fi 7 (CNVi, 8086:7740)' }
+    if ($id -match $Rtl8851beBoardPattern) { $kind = 'supported-rtl8851be'; $chip = 'Realtek RTL8851BE (experimental)' }
+    elseif ($vendor -eq '8086' -and $device -eq '7740' -and $FriendlyName -match '(?i)Wi-?Fi 7|\bBE2\d\d\b') { $kind = 'intel-be'; $chip = 'Intel Wi-Fi 7 (CNVi, 8086:7740)' }
     # A840 on these subsystems is an AX211 (GF radio), not a BE201 (#383).
     elseif ($id -match '^PCI\\VEN_8086&DEV_A840&SUBSYS_009[048C]8086(?=&|\\|$)') { $kind = 'supported'; $chip = 'Intel AX211 (Wi-Fi 6E, CNVi)' }
     elseif ($id -match '^PCI\\VEN_8086&DEV_E440&SUBSYS_00948086(?=&|\\|$)') { $kind = 'supported'; $chip = 'Intel AX211 (Panther Lake GF)' }
@@ -214,7 +217,8 @@ function Format-CnviWifi7Message($dev) {
   return "This PC's Intel card ($name, PCI\VEN_8086&DEV_7740) carries a Wi-Fi 7 radio. On this ID nekodrop runs only the AX203 and AX211 radios; nekodrop cannot run here."
 }
 function Test-SupportedWifiCard($dev) {
-  return ($dev.InstanceId -match $SupportedCardPattern -and -not (Test-UnportedCnviRadio $dev) -and
+  $rtl8851be = $dev.InstanceId -match $Rtl8851beBoardPattern
+  return (($dev.InstanceId -match $SupportedCardPattern -or $rtl8851be) -and -not (Test-UnportedCnviRadio $dev) -and
           -not (Test-UnportedBe211 $dev.InstanceId $dev.FriendlyName))
 }
 $Be211UnsupportedMessage = 'This PC has an Intel BE211 (PCI\VEN_8086&DEV_A840). It uses a WH radio and different firmware from the BE201; nekodrop does not support it.'
@@ -489,6 +493,11 @@ if ($SelfTest) {
     $rc = Classify-WifiCard $okRtw89
     if ($rc.Kind -ne 'supported-rtw89' -or $rc.Chip -ne 'Realtek RTL8922AE') { $fail += "$okRtw89 classified as $($rc.Kind) / $($rc.Chip)" }
   }
+  $rtl8851be = 'pci\ven_10ec&dev_b851&subsys_e100105b&rev_00\4&1'
+  if (-not (Test-SupportedWifiCard (Dev $rtl8851be)) -or (Classify-WifiCard $rtl8851be).Kind -ne 'supported-rtl8851be') { $fail += 'tested RTL8851BE board not accepted' }
+  foreach ($other in 'PCI\VEN_10EC&DEV_B851', 'PCI\VEN_10EC&DEV_B851&SUBSYS_E100105B&REV_01', 'PCI\VEN_10EC&DEV_B851&SUBSYS_000010EC&REV_00') {
+    if ((Test-SupportedWifiCard (Dev $other)) -or (Classify-WifiCard $other).Kind -ne 'rtl') { $fail += "untested RTL8851BE board accepted: $other" }
+  }
   # The TP-Link RTL8832CU USB adapter (2357:0150): accepted in all forms, with a
   # 4-hex boundary; every other USB adapter stays unsupported.
   foreach ($okUsb in 'USB\VID_2357&PID_0150\00E04C000001', 'USB\VID_2357&PID_0150', 'USB\VID_2357&PID_0150\4&1', 'usb\vid_2357&pid_0150&rev_0100') {
@@ -688,7 +697,7 @@ if ($SelfTest) {
     $other = Get-ScriptAst $report
     if (-not $other) { $fail += 'report.ps1 does not parse' }
     else {
-      foreach ($v in 'SupportedIntelIds', 'WifiChips', 'WifiKinds', 'WifiVendors') {
+      foreach ($v in 'SupportedIntelIds', 'Rtl8851beBoardPattern', 'WifiChips', 'WifiKinds', 'WifiVendors') {
         $mine = Get-LiteralValue $self $v; $theirs = Get-LiteralValue $other $v
         if ($null -eq $theirs -or (ConvertTo-Comparable $mine) -ne (ConvertTo-Comparable $theirs)) { $fail += "`$$v differs from report.ps1's" }
       }
@@ -697,6 +706,7 @@ if ($SelfTest) {
   $restore = Join-Path $PSScriptRoot 'restore.ps1'
   if ($self -and (Test-Path -LiteralPath $restore)) {
     $other = Get-ScriptAst $restore
+    if (-not $other -or (Get-LiteralValue $other 'Rtl8851beBoardPattern') -ne $Rtl8851beBoardPattern) { $fail += 'restore.ps1 uses a different RTL8851BE board pattern' }
     $theirs = if ($other) { Get-LiteralValue $other 'SupportedIntelIds' } else { $null }
     if ($null -eq $theirs -or (ConvertTo-Comparable $SupportedIntelIds) -ne (ConvertTo-Comparable $theirs)) { $fail += "restore.ps1's `$SupportedIntelIds differ" }
   } else { Write-Host 'install.ps1 self-test: restore.ps1 not beside it, ID comparison skipped' }

@@ -118,6 +118,7 @@ Intel AX211（`v2.4.1+`，AX210 家族 A-MPDU 聚合修复后）电脑 → iPhon
 | **MediaTek** | `mtkradio` | MT7920（`14C3:7920`） | 按需接管 | <img src="docs/badges/tier-silver.png" alt="Silver" height="24"><br><sub>实验性，单机实测双向传输</sub> |
 | **Realtek** | `devourer` | RTL8852CE | 按需接管 | <img src="docs/badges/tier-gold.png" alt="Gold" height="24"> |
 | **Realtek** | `rtw89radio` | [RTL8922AE（`10EC:8922`，Wi-Fi 7）](docs/RTL8922AE.md) | 仅按需接管 | <img src="docs/badges/tier-gold.png" alt="Gold" height="24"><br><sub>实测 22–33 MB/s</sub> |
+| **Realtek** | `rtw89radio` | [RTL8851BE（`10EC:B851`、`SUBSYS_E100105B`、`REV_00`）](docs/RTL8851BE.md) | 按需接管或同信道并发（实验性） | <img src="docs/badges/tier-silver.png" alt="Silver" height="24"><br><sub>日本单机双向实测，信道 6 并发、室内信道 44 按需</sub> |
 | **Realtek** | `devourer` | RTL8852BE（`10EC:B852` / `B85B`） | 按需接管 | <img src="docs/badges/tier-silver.png" alt="Silver" height="24"><br><sub>单机实测，双向 32–40 MB/s</sub> |
 | **Realtek** | `devourer` | RTL8822CE (`10EC:C822`) | 按需接管 | <img src="docs/badges/tier-silver.png" alt="Silver" height="24"><br><sub>单机已测双向，暂无聚合提速</sub> |
 | **Realtek** | `devourer` | RTL8832CU（USB，`2357:0150`，C8852C die） | 仅按需（WinUSB 接管，期间不上网） | <img src="docs/badges/tier-silver.png" alt="Silver" height="24"><br><sub>🧪 实验性，双向已实测</sub> |

@@ -17,6 +17,7 @@ struct Sim {
     current: Option<WlanNetwork>,
     silent: bool,
     no_gateway: bool,
+    no_tap: bool,
     restore_fail: bool,
     fail_proxy: bool,
     last_launch: Option<RadioLaunch>,
@@ -197,6 +198,9 @@ impl HardwareBackend for MockHardwareBackend {
     }
     fn tap(&self) -> Option<Adapter> {
         self.record("tap");
+        if self.state().no_tap {
+            return None;
+        }
         Some(Adapter {
             id: Uuid::from_u128(10),
             ..Default::default()
@@ -278,6 +282,117 @@ fn setup(cfg: ServiceConfig, chip: ChipKind) -> (Supervisor, Arc<MockHardwareBac
 }
 fn sec(n: u64) -> Duration {
     Duration::from_secs(n)
+}
+#[cfg(test)]
+fn rtl8851_setup(pin: i32, channel: i32) -> (Supervisor, Arc<MockHardwareBackend>, Instant) {
+    let p = crate::card_catalog::match_active(r"PCI\VEN_10EC&DEV_B851&SUBSYS_E100105B&REV_00\4&1").unwrap();
+    let h = Arc::new(MockHardwareBackend::with_profile(p));
+    h.state().current = Some(WlanNetwork {
+        ssid: "Home".into(),
+        bssid: "02:11:22:33:44:55".into(),
+        security: "WPA2-Personal".into(),
+        passphrase: Some("test-only".into()),
+        channel,
+        ..Default::default()
+    });
+    let cfg = ServiceConfig { country: "JP".into(), pin_channel: pin, ..Default::default() };
+    let s = Supervisor::with_backend(cfg, &RadioPluginHost::default(), h.clone());
+    (s, h, Instant::now())
+}
+
+#[test]
+fn rtl8851_shared_channel_and_handback() {
+    for (pin, ch) in [(0, 6), (6, 6), (44, 44)] {
+        let (s, h, t) = rtl8851_setup(pin, ch);
+        s.boot();
+        s.tick(t);
+        let args = h.state().last_launch.as_ref().unwrap().args.clone();
+        assert_eq!(args, [ch.to_string().as_str(), "--width", "20", "--rtl8851be",
+                          "--sta-config", "sta.conf", "--country", "JP"]);
+        h.line(&format!("ready on channel {ch}, waiting for a client"));
+        h.line("event: wifi connected");
+        s.tick(t + sec(1));
+        h.line("event: peer-channel 149");
+        s.tick(t + sec(24));
+        s.tick(t + sec(40));
+        assert_eq!(s.lock().wifi, "connected");
+        assert_eq!(s.lock().channel, ch);
+        assert_eq!(h.state().ops.iter().filter(|op| *op == "radio").count(), 1);
+        s.handle_command(1, &json!({"do":"stop"}));
+        s.tick(t + sec(41));
+        h.ordered(&["tap", "backup", "proxy", "station:02:11:22:33:44:55", "radio",
+                    "awdld", "ping", "kill", "release", "vendor", "restore-wlan", "prefer Home", "connect-default"]);
+        assert!(!h.state().proxy);
+    }
+}
+
+#[test]
+fn rtl8851_gateway_loss_returns_to_windows() {
+    let (s, h, t) = rtl8851_setup(6, 6);
+    boot(&s, &h, t);
+    h.line("event: wifi connected");
+    s.tick(t + sec(1));
+    s.tick(t + sec(22));
+    assert!(s.lock().rt.confirmed);
+    h.state().silent = true;
+    for n in [38, 54, 70, 86, 87] {
+        s.tick(t + sec(n));
+    }
+    assert_eq!(s.snapshot()["concurrentFallback"], "station-gateway-lost");
+    assert!(!h.state().proxy);
+    assert!(!h.state().ops.iter().any(|op| op == "rejoin"));
+}
+
+#[test]
+fn rtl8851_invalid_profile_keeps_native_wifi() {
+    for case in 0..5 {
+        let (s, h, t) = rtl8851_setup(6, 6);
+        {
+            let mut m = h.state();
+            let n = m.current.as_mut().unwrap();
+            match case {
+                0 => n.security = "WPA3".into(),
+                1 => n.passphrase = None,
+                2 => n.bssid = "ff:ff:ff:ff:ff:ff".into(),
+                3 => n.psk_hex = Some("bad".into()),
+                _ => m.current = None,
+            }
+        }
+        s.boot();
+        s.tick(t);
+        assert_eq!(s.snapshot()["effectiveMode"], "ondemand");
+        assert!(!h.state().proxy);
+    }
+}
+
+#[test]
+fn rtl8851_timeout_returns_to_windows_without_scanning() {
+    let (s, h, t) = rtl8851_setup(6, 6);
+    boot(&s, &h, t);
+    h.line("event: wifi 4-way handshake");
+    s.tick(t + sec(25));
+    assert!(h.state().proxy);
+    s.tick(t + sec(31));
+    s.tick(t + sec(32));
+    assert_eq!(s.snapshot()["concurrentFallback"], "station-timeout");
+    assert!(!h.state().proxy);
+    assert!(!h.state().ops.iter().any(|op| op.starts_with("scan")));
+    h.ordered(&["kill", "release", "vendor", "restore-wlan", "connect-default"]);
+}
+
+#[test]
+fn rtl8851_preflight_keeps_native_wifi() {
+    for (pin, ch, no_tap) in [(0, 9, false), (0, 44, false), (44, 6, false),
+                              (6, 44, false), (149, 6, false), (44, 44, true)] {
+        let (s, h, t) = rtl8851_setup(pin, ch);
+        h.state().no_tap = no_tap;
+        s.boot();
+        s.tick(t);
+        s.tick(t + sec(1));
+        assert_eq!(s.snapshot()["effectiveMode"], "ondemand");
+        assert!(s.lock().config.unsupported_networks.is_empty());
+        assert!(!h.state().ops.iter().any(|op| matches!(op.as_str(), "proxy" | "backup" | "radio")));
+    }
 }
 fn boot(s: &Supervisor, h: &MockHardwareBackend, t: Instant) {
     s.boot();

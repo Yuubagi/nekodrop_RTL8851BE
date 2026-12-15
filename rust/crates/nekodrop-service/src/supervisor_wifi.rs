@@ -35,6 +35,10 @@ impl SupervisorInner {
         selected.into_iter().map(|v| v.1).collect()
     }
     pub(super) fn scan(&mut self, ssid: &str, background: bool, now: Instant) {
+        if self.rt.card.as_ref().is_some_and(|c| c.profile.is_rtl8851be()) {
+            self.wifi_error = "Select the Wi-Fi network in Windows before starting shared-channel AirDrop".into();
+            return;
+        }
         if self.state != RadioState::On || self.mode_changing {
             self.rt.pending_scan = Some(ssid.into());
             return;
@@ -62,6 +66,9 @@ impl SupervisorInner {
     ) -> &'static str {
         if self.effective_mode() != NetMode::Concurrent {
             return "needs concurrent mode";
+        }
+        if self.rt.card.as_ref().is_some_and(|c| c.profile.is_rtl8851be()) {
+            return "Select the Wi-Fi network in Windows before starting shared-channel AirDrop";
         }
         let ssid = cmd["ssid"].as_str().unwrap_or("");
         let pw = cmd["password"].as_str().filter(|s| !s.is_empty());
@@ -381,7 +388,9 @@ impl Supervisor {
         }
         if !alive {
             s.rt.failures += 1;
-            if s.rt.retained && s.rt.failures >= 4 {
+            if s.rt.failures >= 4 && s.rt.card.as_ref().is_some_and(|c| c.profile.is_rtl8851be()) {
+                s.station_unavailable("station-gateway-lost")
+            } else if s.rt.retained && s.rt.failures >= 4 {
                 s.stop()
             } else if s.rt.failures == 4 {
                 s.note("the gateway does not answer; joining Wi-Fi again");

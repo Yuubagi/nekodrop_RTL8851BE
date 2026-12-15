@@ -262,7 +262,9 @@ void WifiStation::reset_join_state() {
   _ap_heard_running = false;
   _keys_installed = _ptk_ready = _replay_valid = _rekey = _ptk_installed = _m4_unsent = false;
   _install_at = 0;
+  _last_eapol_us = 0;
   _gtk_len = 0;
+  _gtk_rsc = 0;
   _gtk_in_fw_valid = false;
   _last_reply.clear();
   _addba_answers.clear();
@@ -339,7 +341,7 @@ std::string WifiStation::choose_akm() {
  * a reinstall resets its sequence counters for nothing (round 2 #1). */
 bool WifiStation::install_gtk() {
   if (_gtk_in_fw_valid && _gtk_in_fw_idx == _gtk_index && std::memcmp(_gtk_in_fw, _gtk, 16) == 0) return true;
-  if (!_dev.sta_set_key(true, _gtk_index, _gtk)) return false;
+  if (!_dev.sta_set_group_key(_gtk_index, _gtk, _gtk_rsc)) return false;
   std::memcpy(_gtk_in_fw, _gtk, 16);
   _gtk_in_fw_idx = static_cast<uint8_t>(_gtk_index);
   _gtk_in_fw_valid = true;
@@ -1475,6 +1477,7 @@ void WifiStation::handle_eapol(const uint8_t *body, size_t len, bool encrypted) 
   }
   const size_t total = 4 + be16(body + 2);
   if (total > len || total < 99) return;
+  _last_eapol_us = _now;
   const uint16_t info = be16(body + 5);
   if ((info & kKeyVersionMask) != key_version()) {
     _log("station: unexpected EAPOL key version " + std::to_string(info & kKeyVersionMask) + " for " + akm_name());
@@ -1578,6 +1581,7 @@ void WifiStation::handle_eapol(const uint8_t *body, size_t len, bool encrypted) 
       if (!crypto::aes_unwrap(kck() + 16, 16, key_data, data_len, plain))
         return fail("could not unwrap the group key");
       if (!take_gtk(plain)) return fail("message 3/4 carries no usable group key");
+      _gtk_rsc = le48(body + 65);
       take_igtk(plain);
       if (_pmf && !_igtk_valid) _log("station: message 3/4 carries no integrity group key");
     }
@@ -1610,6 +1614,7 @@ void WifiStation::handle_eapol(const uint8_t *body, size_t len, bool encrypted) 
     if (!(info & kKeyEncryptedData) || !crypto::aes_unwrap(_ptk + 16, 16, key_data, data_len, plain) ||
         !take_gtk(plain))
       return fail("the group key update could not be read");
+    _gtk_rsc = le48(body + 65);
     take_igtk(plain);
     if (!install_gtk()) return fail("the firmware refused the new group key");
     if (!install_igtk()) return fail("the firmware refused the new integrity group key");

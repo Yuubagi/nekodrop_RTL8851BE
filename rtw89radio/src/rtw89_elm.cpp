@@ -303,11 +303,9 @@ ElmError parse_elm(const FirmwareImage &image, const ElmParseOptions &options,
   }
 
   // BB gain is optional in Linux. The pinned RTL8922A image includes it.
-  for (const auto slot : {std::size_t{0}, kRadioFirstSlot, kRadioFirstSlot + 1}) {
-    if (parsed.selected[slot] == kNoElement) {
-      return fail(ElmError::MissingElement, detail,
-                  "firmware has no AID-compatible BB/RF PHY ELM for RTL8922AE");
-    }
+  if (parsed.selected[0] == kNoElement || parsed.selected[kRadioFirstSlot] == kNoElement ||
+      (options.require_radio_b && parsed.selected[kRadioFirstSlot + 1] == kNoElement)) {
+    return fail(ElmError::MissingElement, detail, "firmware has no AID-compatible PHY ELM for a required path");
   }
   out = std::move(parsed);
   return ElmError::None;

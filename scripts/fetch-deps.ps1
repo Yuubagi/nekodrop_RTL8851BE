@@ -8,7 +8,7 @@
 #   winlibs MinGW   GCC for awdld
 #   WDK (NuGet)     UMDF headers and tools, only when no WDK is installed
 # Pinned to the versions nekodrop is tested with; the downloads are checked by SHA-256.
-param([switch]$Rtw89Only)
+param([switch]$Rtw89Only, [switch]$Rtl8851beOnly)
 
 $ErrorActionPreference = 'Stop'
 $tp = Join-Path (Split-Path $PSScriptRoot -Parent) 'third_party'
@@ -48,8 +48,29 @@ function Get-Rtw89Firmware {
   "linux-firmware (Realtek RTL8922AE) @ $($lfw.Substring(0, 7))"
 }
 
+function Get-Rtl8851beFirmware {
+  $rtl8851beFw = Join-Path $tp 'linux-firmware-rtl8851be'
+  New-Item -ItemType Directory -Force $rtl8851beFw | Out-Null
+  $rtl8851beRevision = 'bccca66f16378bc0097dccadf42b64cf08afb8f5'
+  $rtl8851beFiles = @(
+    @('rtw8851b_fw.bin', '945C854D7CF69DD97BF1DA0181B011787D9B3C5D59C47E8B9DBEA4EB4EEE170B'),
+    @('rtw8851b_fw-1.bin', '1C4CCB5FA06BF5649146025E95993DB66876A1FBC0BD766EC05686587F69C1B7')
+  )
+  foreach ($firmware in $rtl8851beFiles) {
+    Get-File "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/$rtl8851beRevision/rtw89/$($firmware[0])" `
+             (Join-Path $rtl8851beFw $firmware[0]) $firmware[1]
+  }
+  "linux-firmware (Realtek RTL8851BE) @ $($rtl8851beRevision.Substring(0, 7))"
+}
+
 if ($Rtw89Only) {
   Get-Rtw89Firmware
+  Get-Rtl8851beFirmware
+  return
+}
+
+if ($Rtl8851beOnly) {
+  Get-Rtl8851beFirmware
   return
 }
 
@@ -146,6 +167,7 @@ foreach ($f in @(@('WIFI_RAM_CODE_MT6639_2_1.bin', 'E841F5ED4FE547FF2F15275A2F33
 
 # Realtek RTL8922AE firmware and licence from the same pinned linux-firmware commit.
 Get-Rtw89Firmware
+Get-Rtl8851beFirmware
 
 # Intel BE200 (GL/FM) and BE201 (Bz/FM) API 100 firmware (embeds PNVM in TLV 74).
 $be200Fw = Join-Path $tp 'linux-firmware-iwlwifi-be200'

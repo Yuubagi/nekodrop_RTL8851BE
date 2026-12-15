@@ -67,10 +67,6 @@ void set_detail(std::string *detail, const std::string &message) {
   return static_cast<FirmwareType>(type);
 }
 
-[[nodiscard]] bool is_normal(const MfwEntry &entry) noexcept {
-  return entry.type == FirmwareType::Normal && entry.mp == 0;
-}
-
 [[nodiscard]] std::string file_name(unsigned suffix) {
   std::ostringstream name;
   name << "rtw8922a_fw";
@@ -86,7 +82,8 @@ void set_detail(std::string *detail, const std::string &message) {
 [[nodiscard]] FirmwareError parse_suit_in_bytes(std::size_t fw,
                                                 std::size_t suit_size,
                                                 FirmwareImage &out,
-                                                std::string *detail) {
+                                                std::string *detail,
+                                                FirmwareTarget target = FirmwareTarget::Rtl8922a) {
   const std::uint8_t *bytes = out.bytes.data();
   const std::size_t fw_end = fw + suit_size;
   if (suit_size < 32 || !range_ok(fw, suit_size, out.bytes.size())) {
@@ -125,11 +122,19 @@ void set_detail(std::string *detail, const std::string &message) {
   std::size_t base_header = 0;
   if (out.header_version == 0) {
     base_header = 32 + section_count * 16;
-    out.header_length = (w3 >> 16) & 0xffu;
-    if (out.header_length == 0) {
-      out.header_length = base_header;
+    const auto reported_header_length = (w3 >> 16) & 0xffu;
+    out.header_length = out.dynamic_header || reported_header_length != 0
+                            ? reported_header_length : base_header;
+    if (target == FirmwareTarget::Rtl8851b && !out.dynamic_header) out.header_length = base_header;
+    if (out.dynamic_header) {
+      if (out.header_length < base_header + 8 || out.header_length > suit_size) {
+        return fail(FirmwareError::BadFirmwareHeader, detail, "v0 dynamic FWDL header is truncated");
+      }
+      out.dynamic_header_length = out.header_length - base_header;
+      if (le32(bytes + fw + base_header) != out.dynamic_header_length) {
+        return fail(FirmwareError::BadFirmwareHeader, detail, "v0 dynamic FWDL header length mismatch");
+      }
     }
-    out.dynamic_header_length = 0;
   } else if (out.header_version == 1) {
     if (suit_size < 48) {
       return fail(FirmwareError::BadFirmwareHeader, detail, "v1 FWDL header is truncated");
@@ -159,6 +164,13 @@ void set_detail(std::string *detail, const std::string &message) {
       out.dynamic_header_length > out.header_length - base_header) {
     return fail(FirmwareError::BadFirmwareHeader, detail,
                 "FWDL header length does not cover its section table");
+  }
+  if (target == FirmwareTarget::Rtl8851b) {
+    if (out.header_version != 0) {
+      return fail(FirmwareError::UnsupportedHeaderVersion, detail, "RTL8851BE requires a v0 FWDL header");
+    }
+    // Linux rtw89 uses the fixed AX FWDL section packet length for this chip.
+    out.part_size = kFwdlDefaultPartSize;
   }
 
   out.sections.clear();
@@ -344,7 +356,7 @@ const char *firmware_error_string(FirmwareError error) noexcept {
 
 FirmwareError parse_firmware(std::span<const std::uint8_t> input,
                              std::uint8_t device_cv, FirmwareImage &out,
-                             std::string *detail) {
+                             std::string *detail, FirmwareTarget target) {
   out = FirmwareImage{};
   out.requested_cv = device_cv;
   if (input.empty()) {
@@ -381,17 +393,22 @@ FirmwareError parse_firmware(std::span<const std::uint8_t> input,
     out.mfw_entries.push_back(entry);
   }
 
-  std::size_t chosen = out.mfw_entries.size();
-  std::uint8_t chosen_cv = 0;
-  for (std::size_t i = 0; i < out.mfw_entries.size(); ++i) {
-    const MfwEntry &entry = out.mfw_entries[i];
-    if (!is_normal(entry) || entry.cv > device_cv ||
-        (chosen != out.mfw_entries.size() && entry.cv <= chosen_cv)) {
-      continue;
+  const auto find_entry = [&](FirmwareType type) {
+    std::size_t best = out.mfw_entries.size();
+    for (std::size_t i = 0; i < out.mfw_entries.size(); ++i) {
+      const MfwEntry &entry = out.mfw_entries[i];
+      if (entry.type == type && entry.mp == 0 && entry.cv <= device_cv &&
+          (best == out.mfw_entries.size() || entry.cv > out.mfw_entries[best].cv)) {
+        best = i;
+      }
     }
-    chosen = i;
-    chosen_cv = entry.cv;
-  }
+    return best;
+  };
+  // RTL8851B sets try_ce_fw in the Linux chip definition. The other backend
+  // requests only the normal WCPU image.
+  std::size_t chosen = target == FirmwareTarget::Rtl8851b
+      ? find_entry(FirmwareType::NormalCe) : out.mfw_entries.size();
+  if (chosen == out.mfw_entries.size()) chosen = find_entry(FirmwareType::Normal);
   if (chosen == out.mfw_entries.size()) {
     return fail(FirmwareError::NoMatchingFirmware, detail,
                 "MFW has no normal entry at or below requested CV");
@@ -399,17 +416,17 @@ FirmwareError parse_firmware(std::span<const std::uint8_t> input,
   out.selected_mfw_entry = chosen;
   out.selected_offset = out.mfw_entries[chosen].offset;
   out.selected_size = out.mfw_entries[chosen].size;
-  out.selected_cv = chosen_cv;
+  out.selected_cv = out.mfw_entries[chosen].cv;
 
   const std::size_t mfw_end = static_cast<std::size_t>(
       out.mfw_entries.back().offset) + out.mfw_entries.back().size;
-  out.element_offset = align16(mfw_end);
+  out.element_offset = mfw_end == length ? length : align16(mfw_end);
   if (out.element_offset > length) {
     return fail(FirmwareError::BadMfwHeader, detail, "ELM offset is beyond the file");
   }
 
   const FirmwareError suit_error =
-      parse_suit_in_bytes(out.selected_offset, out.selected_size, out, detail);
+      parse_suit_in_bytes(out.selected_offset, out.selected_size, out, detail, target);
   if (suit_error != FirmwareError::None) {
     return suit_error;
   }
@@ -451,7 +468,7 @@ FirmwareError parse_firmware(std::span<const std::uint8_t> input,
 }
 
 FirmwareError load_firmware(const std::filesystem::path &path, std::uint8_t device_cv,
-                            FirmwareImage &out, std::string *detail) {
+                            FirmwareImage &out, std::string *detail, FirmwareTarget target) {
   std::ifstream file(path, std::ios::binary);
   if (!file) {
     return fail(FirmwareError::FileOpen, detail, path.string());
@@ -470,11 +487,23 @@ FirmwareError load_firmware(const std::filesystem::path &path, std::uint8_t devi
       return fail(FirmwareError::FileRead, detail, path.string());
     }
   }
-  FirmwareError error = parse_firmware(bytes, device_cv, out, detail);
+  FirmwareError error = parse_firmware(bytes, device_cv, out, detail, target);
   if (error == FirmwareError::None) {
     out.source = path;
   }
   return error;
+}
+
+FirmwareError select_rtl8851be_firmware(const std::filesystem::path &directory,
+                                        std::uint8_t device_cv, FirmwareImage &out,
+                                        std::string *detail) {
+  for (const char *name : {"rtw8851b_fw-1.bin", "rtw8851b_fw.bin"}) {
+    const auto path = directory / name;
+    if (std::filesystem::is_regular_file(path)) {
+      return load_firmware(path, device_cv, out, detail, FirmwareTarget::Rtl8851b);
+    }
+  }
+  return fail(FirmwareError::FileOpen, detail, "no RTL8851BE firmware file in " + directory.string());
 }
 
 FirmwareError select_firmware(const std::filesystem::path &directory, std::uint8_t device_cv,

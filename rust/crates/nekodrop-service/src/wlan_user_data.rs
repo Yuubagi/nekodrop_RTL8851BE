@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-use crate::{storage::wide, tap_net::string, wlan::value};
+use crate::{storage::wide, tap_net::string, wlan::{self, child_element, element, escape, value}};
 use std::{
     collections::BTreeMap,
     ptr::{null, null_mut},
@@ -42,6 +42,116 @@ impl Drop for Impersonation {
         if unsafe { RevertToSelf() } == 0 {
             std::process::abort()
         }
+    }
+}
+
+#[repr(C)]
+struct Credential {
+    flags: u32,
+    kind: u32,
+    target: *mut u16,
+    comment: *mut u16,
+    last_written: [u32; 2],
+    blob_size: u32,
+    blob: *mut u8,
+    persist: u32,
+    attribute_count: u32,
+    attributes: *mut core::ffi::c_void,
+    target_alias: *mut u16,
+    username: *mut u16,
+}
+#[link(name = "advapi32")]
+extern "system" {
+    fn CredReadW(target: *const u16, kind: u32, flags: u32, credential: *mut *mut Credential) -> i32;
+    fn CredFree(credential: *mut Credential);
+}
+struct CredentialMemory(*mut Credential);
+impl Drop for CredentialMemory {
+    fn drop(&mut self) {
+        unsafe { CredFree(self.0) }
+    }
+}
+
+fn append_xml_utf16(out: &mut Vec<u16>, units: impl IntoIterator<Item = u16>) {
+    for unit in units {
+        let escape = match unit {
+            38 => "&amp;",
+            60 => "&lt;",
+            62 => "&gt;",
+            _ => {
+                out.push(unit);
+                continue;
+            }
+        };
+        out.extend(escape.encode_utf16());
+    }
+}
+
+fn is_peap_mschapv2(xml: &str) -> bool {
+    let Some(config) = element(xml, "EapHostConfig") else {
+        return false;
+    };
+    let outer = child_element(config, "EapMethod").and_then(|v| child_element(v, "Type"));
+    let inner = child_element(config, "Config")
+        .and_then(|v| child_element(v, "Eap"))
+        .and_then(|v| child_element(v, "EapType"))
+        .and_then(|v| child_element(v, "Eap"))
+        .and_then(|v| child_element(v, "Type"));
+    is_enterprise_profile(xml) && outer.map(str::trim) == Some("25") && inner.map(str::trim) == Some("26")
+}
+
+pub(crate) fn restore_saved_peap(id: Uuid, profile: &str) -> bool {
+    let Ok(xml) = wlan::get_profile(id, profile, false) else {
+        return false;
+    };
+    if !is_peap_mschapv2(&xml) {
+        return false;
+    }
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" { fn WTSGetActiveConsoleSessionId() -> u32; }
+        let mut token = null_mut();
+        if WTSQueryUserToken(WTSGetActiveConsoleSessionId(), &mut token) == 0 {
+            return false;
+        }
+        let impersonated = ImpersonateLoggedOnUser(token);
+        CloseHandle(token);
+        if impersonated == 0 { return false; }
+        let _guard = Impersonation;
+        let mut raw = null_mut();
+        let target = wide(&format!("NekoDrop/RTL8851BE/WLAN/{profile}"));
+        if CredReadW(target.as_ptr(), 1, 0, &mut raw) == 0 || raw.is_null() {
+            return false;
+        }
+        let credential = CredentialMemory(raw);
+        let data = &*credential.0;
+        if data.username.is_null() || data.blob.is_null() || data.blob_size == 0 || data.blob_size % 2 != 0 {
+            return false;
+        }
+        let identity = string(data.username);
+        let (domain, user) = identity.split_once('\\').unwrap_or(("", identity.as_str()));
+        let domain = if domain.is_empty() { String::new() } else {
+            format!("<LogonDomain>{}</LogonDomain>", escape(domain))
+        };
+        let blob = std::slice::from_raw_parts(data.blob, data.blob_size as usize);
+        let prefix = format!(concat!(
+            "<EapHostUserCredentials xmlns=\"http://www.microsoft.com/provisioning/EapHostUserCredentials\"><EapMethod>",
+            "<Type xmlns=\"http://www.microsoft.com/provisioning/EapCommon\">25</Type>",
+            "<AuthorId xmlns=\"http://www.microsoft.com/provisioning/EapCommon\">0</AuthorId></EapMethod><Credentials>",
+            "<Eap xmlns=\"http://www.microsoft.com/provisioning/BaseEapUserPropertiesV1\"><Type>25</Type>",
+            "<EapType xmlns=\"http://www.microsoft.com/provisioning/MsPeapUserPropertiesV1\">",
+            "<Eap xmlns=\"http://www.microsoft.com/provisioning/BaseEapUserPropertiesV1\"><Type>26</Type>",
+            "<EapType xmlns=\"http://www.microsoft.com/provisioning/MsChapV2UserPropertiesV1\">",
+            "<Username>{}</Username><Password>"), escape(user));
+        let suffix = format!("</Password>{domain}</EapType></Eap></EapType></Eap></Credentials></EapHostUserCredentials>");
+        let mut request = Vec::with_capacity(prefix.len() + suffix.len() + blob.len() * 3 + 1);
+        request.extend(prefix.encode_utf16());
+        append_xml_utf16(&mut request, blob.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+        request.extend(suffix.encode_utf16());
+        request.push(0);
+        let ok = wlan::set_peap_user_data(id, profile, &request);
+        for unit in &mut request { std::ptr::write_volatile(unit, 0); }
+        ok
     }
 }
 type Values = BTreeMap<Vec<u16>, (u32, Vec<u8>)>;
@@ -202,6 +312,15 @@ pub fn selftest() {
     assert!(is_enterprise_profile("<x:useOneX> TRUE </x:useOneX>"));
     assert!(!is_enterprise_profile("not xml"));
     assert!(!is_enterprise_profile("<useOneX>false</useOneX>"));
+    let peap = concat!(
+        "<WLANProfile><useOneX>true</useOneX><EapHostConfig>",
+        "<EapMethod><Type>25</Type></EapMethod>",
+        "<Config><Eap><Type>25</Type><EapType>",
+        "<Eap><Type>26</Type></Eap>",
+        "</EapType></Eap></Config></EapHostConfig></WLANProfile>"
+    );
+    assert!(is_peap_mschapv2(peap));
+    assert!(!is_peap_mschapv2(&peap.replace("<Type>26", "<Type>13")));
     struct Mock(BTreeMap<Uuid, Values>, bool);
     impl Store for Mock {
         fn read(&self, id: Uuid) -> Option<Values> {

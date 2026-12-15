@@ -45,6 +45,8 @@ enum class FirmwareType : std::uint8_t {
   LogFormat = 255,
 };
 
+enum class FirmwareTarget { Rtl8922a, Rtl8851b };
+
 enum class FirmwareError {
   None,
   Empty,
@@ -140,17 +142,19 @@ struct FirmwareImage {
 
 [[nodiscard]] const char *firmware_error_string(FirmwareError error) noexcept;
 
-// Parse one complete linux-firmware rtw8922a container. The output owns a
+// Parse one complete linux-firmware container. The output owns a
 // copy of bytes so section and element views remain valid for its lifetime.
 [[nodiscard]] FirmwareError parse_firmware(std::span<const std::uint8_t> bytes,
                                            std::uint8_t device_cv,
                                            FirmwareImage &out,
-                                           std::string *detail = nullptr);
+                                           std::string *detail = nullptr,
+                                           FirmwareTarget target = FirmwareTarget::Rtl8922a);
 
 [[nodiscard]] FirmwareError load_firmware(const std::filesystem::path &path,
                                           std::uint8_t device_cv,
                                           FirmwareImage &out,
-                                          std::string *detail = nullptr);
+                                          std::string *detail = nullptr,
+                                          FirmwareTarget target = FirmwareTarget::Rtl8922a);
 
 // Select the newest usable file in the order used by the Phase 1 bring-up:
 // rtw8922a_fw-4.bin ... rtw8922a_fw-1.bin, then rtw8922a_fw.bin.
@@ -158,6 +162,11 @@ struct FirmwareImage {
                                             std::uint8_t device_cv,
                                             FirmwareImage &out,
                                             std::string *detail = nullptr);
+
+[[nodiscard]] FirmwareError select_rtl8851be_firmware(const std::filesystem::path &directory,
+                                                      std::uint8_t device_cv,
+                                                      FirmwareImage &out,
+                                                      std::string *detail = nullptr);
 
 [[nodiscard]] inline FirmwareError select_firmware_for_cv(
     const std::filesystem::path &directory, std::uint8_t device_cv, FirmwareImage &out,

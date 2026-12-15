@@ -30,6 +30,9 @@ public:
   /* What association agreed on (HT/VHT/width), before sta_associated. */
   virtual void sta_join_update(const StaParams &p) = 0;
   virtual bool sta_set_key(bool group, unsigned key_index, const uint8_t key[16]) = 0;
+  virtual bool sta_set_group_key(unsigned key_index, const uint8_t key[16], uint64_t /*rx_sequence*/) {
+    return sta_set_key(true, key_index, key);
+  }
   virtual bool sta_set_mfp(bool on) = 0;
   virtual bool sta_set_igtk(unsigned key_id, const uint8_t key[16], uint64_t rsc) = 0;
   /* Firmware rate control for the AP; afterwards sta_tlc() is true and

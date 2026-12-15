@@ -394,6 +394,19 @@ pub fn restore_and_connect(
                 if cancel() {
                     return false;
                 }
+                if reconnect && !preferred.is_empty() &&
+                    crate::card_catalog::match_active(instance).is_some_and(|p| p.is_rtl8851be()) {
+                    for profile in profile_names(id) {
+                        if profile == preferred || get_profile(id, &profile, false).ok().is_some_and(|xml| {
+                            element(&xml, "SSID").and_then(|ssid| value(ssid, "name")).as_deref() == Some(preferred)
+                        }) {
+                            if restore_saved_peap(id, &profile) {
+                                tracing::info!("Restored saved PEAP credentials for RTL8851BE");
+                            }
+                            break;
+                        }
+                    }
+                }
                 if !radio_ok
                     || !reconnect
                     || ipv4_ready(id)

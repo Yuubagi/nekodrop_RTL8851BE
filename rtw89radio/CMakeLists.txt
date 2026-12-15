@@ -9,6 +9,9 @@ add_compile_definitions(_CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../radiocommon ${CMAKE_CURRENT_BINARY_DIR}/radiocommon)
 
 add_library(rtw89core STATIC
+    src/rtw8851be_efuse.cpp
+    src/rtw8851be_power.cpp
+    src/rtw8851be_station_ccmp.cpp
     src/rtw89_fw.cpp
     src/rtw89_elm.cpp
     src/rtw89_gain.cpp
@@ -18,7 +21,7 @@ add_library(rtw89core STATIC
     src/rtw89_rx.cpp
     src/rtw8922a.cpp)
 target_include_directories(rtw89core PUBLIC src)
-target_link_libraries(rtw89core PUBLIC radiocommon)
+target_link_libraries(rtw89core PUBLIC radiocommon radiocommon_sta)
 
 add_executable(rtw89probe src/probe_main.cpp)
 target_link_libraries(rtw89probe PRIVATE rtw89core winmm)
@@ -34,3 +37,8 @@ endforeach()
 enable_testing()
 add_test(NAME rtw89_selftest COMMAND rtw89_selftest
     --fw-dir "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/linux-firmware-rtw8922a")
+
+set(rtl8851be_fw_dir "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/linux-firmware-rtl8851be")
+if(EXISTS "${rtl8851be_fw_dir}/rtw8851b_fw-1.bin" AND EXISTS "${rtl8851be_fw_dir}/rtw8851b_fw.bin")
+    add_test(NAME rtl8851be_bringup_selftest COMMAND rtw89_selftest --rtl8851be-fw-dir "${rtl8851be_fw_dir}")
+endif()

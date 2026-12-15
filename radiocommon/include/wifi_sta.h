@@ -83,6 +83,10 @@ public:
   void stop();
 
   State state() const { return _state; }
+  bool can_leave_channel(uint64_t now_us) const {
+    return _state == State::Running && !_rekey && !_install_at && !_m4_unsent &&
+           now_us >= _last_eapol_us && now_us - _last_eapol_us >= 300000;
+  }
   const char *state_name() const;
   /* Why the network's security cannot be joined ("" when it can or is not
    * known yet): "tkip-group" (WPA/WPA2 mixed: CCMP pairwise, TKIP group),
@@ -241,7 +245,9 @@ private:
   uint8_t _replay[8] = {};
   bool _replay_valid = false, _keys_installed = false, _ptk_ready = false;
   uint64_t _install_at = 0;
+  uint64_t _last_eapol_us = 0;
   uint8_t _gtk[32] = {};
+  uint64_t _gtk_rsc = 0;
   unsigned _gtk_len = 0, _gtk_index = 1;
   std::vector<uint8_t> _rsn_ie;
 

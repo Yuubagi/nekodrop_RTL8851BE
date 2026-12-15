@@ -36,7 +36,7 @@ Copy-Item $rtlRadio "$stage\radio\nekodrop-radio-rtl.exe"
 & "$PSScriptRoot\build-radio-rtw89.ps1" | Out-Null
 $rtw89Build = "$repo\build\rtw89radio"
 Copy-Item "$rtw89Build\nekodrop-radio-rtw89.exe" "$stage\radio\"
-Copy-Item "$rtw89Build\firmware\rtw8922a_fw*.bin" "$stage\radio\firmware\"
+Copy-Item "$rtw89Build\firmware\rtw8922a_fw*.bin", "$rtw89Build\firmware\rtw8851b_fw-1.bin" "$stage\radio\firmware\"
 
 'radio (MediaTek MT7902)'
 & "$PSScriptRoot\build-radio-mt.ps1" | Out-Null

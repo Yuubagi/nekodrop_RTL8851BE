@@ -1009,24 +1009,30 @@ std::array<std::uint8_t, 4> build_role_maintain_h2c(std::uint8_t mac_id, bool re
   return buf;
 }
 
-std::array<std::uint8_t, 12> build_join_info_v1_h2c(std::uint8_t mac_id,
-                                                     bool dis_conn,
-                                                     NetType net_type) {
-  std::array<std::uint8_t, 12> buf{};
-  /* fw.c: rtw89_fw_h2c_join_info, BE v1.  The standalone backend has one
-   * station/no-link role on band 0 / port 0 and sends the disconnect update
-   * before installing the address CAM. */
+std::array<std::uint8_t, 4> build_join_info_ax_h2c(std::uint8_t mac_id,
+                                                    bool dis_conn, NetType net_type) {
+  std::array<std::uint8_t, 4> buf{};
+  // fw.c: the first word is also used by the BE v1 form.
   // fw.h: NET_TYPE is W0[25:24], WIFI_ROLE is W0[29:26].
   const std::uint32_t wifi_role = net_type == NetType::AdHoc ? 4u : 1u;
   const std::uint32_t w0 = static_cast<std::uint32_t>(mac_id) |
                            (dis_conn ? 1u << 8 : 0u) |
                            (static_cast<std::uint32_t>(net_type) << 24) |
                            (wifi_role << 26);
+  write_le32_word(buf, 0, w0);
+  return buf;
+}
+
+std::array<std::uint8_t, 12> build_join_info_v1_h2c(std::uint8_t mac_id,
+                                                     bool dis_conn,
+                                                     NetType net_type) {
+  std::array<std::uint8_t, 12> buf{};
+  const auto join = build_join_info_ax_h2c(mac_id, dis_conn, net_type);
+  std::ranges::copy(join, buf.begin());
   // The unassociated single-link VIF has no negotiated HE/EHT capabilities.
   // fw.c: main MACID, MLSR, and the 256 us EMLSR padding/transition defaults.
   const std::uint32_t w1 = (static_cast<std::uint32_t>(mac_id) << 4) |
                            (1u << 12) | (4u << 16) | (5u << 19);
-  write_le32_word(buf, 0, w0);
   write_le32_word(buf, 1, w1);
   return buf;
 }
@@ -1154,11 +1160,20 @@ std::array<std::uint8_t, 8> build_rx_ba_cam_v1(std::uint8_t mac_id,
 
 namespace {
 
+struct AddrCamEntry {
+  std::uint8_t addr_idx = 0;
+  std::uint8_t bssid_idx = 0;
+  std::uint8_t mac_id = 0;
+  std::uint8_t entry_length = 0x20;
+  std::uint8_t security_mode = 2;
+  std::uint16_t association_id = 0;
+};
+
 std::array<std::uint8_t, 60> build_addr_cam_v0_h2c_impl(
     const std::array<std::uint8_t, 6> &self_mac,
     const std::array<std::uint8_t, 6> &tma,
     const std::array<std::uint8_t, 6> &bssid,
-    std::uint8_t addr_cam_idx, std::uint8_t mac_id, bool valid,
+    const AddrCamEntry &entry, bool valid,
     NetType net_type, bool bssid_valid) {
   std::array<std::uint8_t, 60> buf{};
   const std::uint32_t v = valid ? 1u : 0u;
@@ -1170,19 +1185,19 @@ std::array<std::uint8_t, 60> build_addr_cam_v0_h2c_impl(
   };
   // cam.c: RTL8922A uses a short CAM SRAM entry even with the v0 H2C.
   // FWCMD_SET_ADDR_IDX/OFFSET/LEN occupy word 1; this keeps offset zero.
-  write_le32_word(buf, 1, static_cast<std::uint32_t>(addr_cam_idx) |
-                              (0x20u << 16)); // ADDR_CAM_ENT_SHORT_SIZE
+  write_le32_word(buf, 1, std::uint32_t{entry.addr_idx} | (std::uint32_t{entry.entry_length} << 16));
   write_le32_word(buf, 2, v | (static_cast<std::uint32_t>(net_type) << 1) |
                               (sma_h << 16) | (tma_h << 24));
+  write_le32_word(buf, 3, entry.bssid_idx);
   write_le32_word(buf, 4, u32_4(self_mac.data()));
   write_le32_word(buf, 5, static_cast<std::uint32_t>(self_mac[4]) |
                               (static_cast<std::uint32_t>(self_mac[5]) << 8) |
                               (static_cast<std::uint32_t>(tma[0]) << 16) |
                               (static_cast<std::uint32_t>(tma[1]) << 24));
   write_le32_word(buf, 6, u32_4(tma.data() + 2));
-  write_le32_word(buf, 8, static_cast<std::uint32_t>(mac_id));
-  write_le32_word(buf, 9, 2u << 16); // RTW89_ADDR_CAM_SEC_NORMAL; no keys installed
-  write_le32_word(buf, 12, (8u << 16)); // bssid_idx=0, offset=0, len=BSSID_CAM_ENT_SIZE(8)
+  write_le32_word(buf, 8, entry.mac_id);
+  write_le32_word(buf, 9, (entry.association_id & 0xfffu) | (std::uint32_t{entry.security_mode} << 16));
+  write_le32_word(buf, 12, std::uint32_t{entry.bssid_idx} | (8u << 16));
   write_le32_word(buf, 13, (bssid_valid ? 1u : 0u) | (0x3fu << 2) |
                                (static_cast<std::uint32_t>(bssid[0]) << 16) |
                                (static_cast<std::uint32_t>(bssid[1]) << 24));
@@ -1198,7 +1213,7 @@ std::array<std::uint8_t, 60> build_addr_cam_v0_h2c(
     std::uint8_t mac_id, bool valid, NetType net_type) {
   // Preserve the original self/no-link encoder: address-CAM index 0, with
   // the BSSID also used as TMA and matching BSSID-CAM validity.
-  return build_addr_cam_v0_h2c_impl(self_mac, bssid, bssid, 0, mac_id, valid,
+  return build_addr_cam_v0_h2c_impl(self_mac, bssid, bssid, {.mac_id = mac_id}, valid,
                                     net_type, valid);
 }
 
@@ -1208,8 +1223,19 @@ std::array<std::uint8_t, 60> build_peer_addr_cam_v0_h2c(
     const std::array<std::uint8_t, 6> &bssid, bool valid) {
   // Linux cam.c: peer addr_cam uses link_sta->addr as TMA, while the shared
   // AWDL BSSID-CAM remains index 0 and valid across peer invalidation.
-  return build_addr_cam_v0_h2c_impl(self_mac, peer_mac, bssid, 1, 1, valid,
+  return build_addr_cam_v0_h2c_impl(self_mac, peer_mac, bssid, {.addr_idx = 1, .mac_id = 1}, valid,
                                     NetType::AdHoc, true);
+}
+
+std::array<std::uint8_t, 60> build_ax_addr_cam_v0_h2c(
+    const std::array<std::uint8_t, 6> &self_mac,
+    const std::array<std::uint8_t, 6> &bssid,
+    NetType net_type, std::uint16_t association_id, bool valid) {
+  const std::uint8_t index = net_type == NetType::Infrastructure ? 1 : 0;
+  const AddrCamEntry entry{
+      .addr_idx = index, .bssid_idx = index, .mac_id = index, .entry_length = 0x40,
+      .security_mode = 0, .association_id = association_id};
+  return build_addr_cam_v0_h2c_impl(self_mac, bssid, bssid, entry, valid, net_type, valid);
 }
 
 } // namespace rtw89::mac

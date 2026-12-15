@@ -92,7 +92,7 @@ constexpr RegisterUpdate protocol_response_rates(uint8_t cv) {
                  : RegisterUpdate{rtw89_regs::R_BE_PTCL_RRSR1, ~0x1fcfu, 0};
 }
 
-enum class NetType : uint8_t { NoLink = 0, AdHoc = 1 };
+enum class NetType : uint8_t { NoLink = 0, AdHoc = 1, Infrastructure = 2 };
 enum class RxFilter { Default, Monitor, Directed, Awdl };
 
 constexpr RegisterUpdate port0_config(NetType net_type) {
@@ -176,6 +176,7 @@ std::array<uint8_t, 4> build_role_maintain_h2c(
  * station/no-link role before CAM creation. */
 std::array<uint8_t, 12> build_join_info_v1_h2c(
     uint8_t mac_id, bool dis_conn, NetType net_type = NetType::NoLink);
+std::array<uint8_t, 4> build_join_info_ax_h2c(uint8_t mac_id, bool dis_conn, NetType net_type);
 std::array<uint8_t, 132> build_default_cmac_tbl_g7(uint8_t mac_id, bool tx_rpt_en);
 /* Linux rtw89_fw_h2c_ampdu_cmac_tbl_g7: agg_num is the minimum negotiated
  * TX BA window across the peer's active TIDs. The returned bytes are the
@@ -207,5 +208,12 @@ std::array<uint8_t, 60> build_peer_addr_cam_v0_h2c(
     const std::array<uint8_t, 6> &self_mac,
     const std::array<uint8_t, 6> &peer_mac,
     const std::array<uint8_t, 6> &bssid, bool valid);
+
+// RTL8851B uses the full address CAM entry. Slot 0 is the AWDL identity;
+// slot 1 is reserved for the infrastructure station and its AP BSSID.
+std::array<uint8_t, 60> build_ax_addr_cam_v0_h2c(
+    const std::array<uint8_t, 6> &self_mac,
+    const std::array<uint8_t, 6> &bssid,
+    NetType net_type, uint16_t association_id, bool valid);
 
 } // namespace rtw89::mac

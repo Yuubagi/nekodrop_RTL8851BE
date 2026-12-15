@@ -236,6 +236,15 @@ impl SupervisorInner {
             self.stop();
             return;
         }
+        // The fixed-channel backend cannot scan or follow another AWDL peer.
+        // Give its station time to retry authentication, then return to Windows.
+        if self.rt.station && self.rt.card.as_ref().is_some_and(|c| c.profile.is_rtl8851be()) {
+            let since = self.rt.down.unwrap_or(self.started_at).max(self.started_at);
+            if self.wifi != "connected" && age(now, since) >= seconds(30) {
+                self.station_unavailable("station-timeout");
+            }
+            return;
+        }
         if self.config.pin_channel == 0 {
             let passive = self.traits().passive_channel_fallback
                 && self.rt.passive.is_some_and(|t| age(now, t) >= seconds(30))
@@ -322,7 +331,8 @@ impl Supervisor {
                     s.rt.rows.push(ap)
                 }
             }
-            Some("peer") => {
+            // This backend has a fixed, explicitly selected Japan channel.
+            Some("peer") if !s.rt.card.as_ref().is_some_and(|c| c.profile.is_rtl8851be()) => {
                 if let Some(country) = v["country"].as_str().filter(|c| c.len() == 2) {
                     if s.config.country != country {
                         s.config.country = country.into();

@@ -404,6 +404,8 @@ pub async fn announce(
     let mut recent: HashMap<(SocketAddr, bool), Instant> = HashMap::new();
     let mut link = LinkRetry::default();
     let mut buf = vec![0u8; MAX_PACKET];
+    let started = Instant::now();
+    let cross_band = std::env::var("NEKODROP_AWDL_SPARSE_PEERS").as_deref() == Ok("1");
     loop {
         if *stop.borrow() {
             break;
@@ -415,7 +417,14 @@ pub async fn announce(
             }
             continue;
         }
-        if last_announce.is_none_or(|t| t.elapsed() >= ANNOUNCE_PERIOD) {
+        // The initial announcement can queue before the radio first reaches
+        // the AWDL channel. Use the one-second startup cadence on this link.
+        let announce_period = if cross_band && started.elapsed() < Duration::from_secs(8) {
+            Duration::from_secs(1)
+        } else {
+            ANNOUNCE_PERIOD
+        };
+        if last_announce.is_none_or(|t| t.elapsed() >= announce_period) {
             send(&mut sock, &announcement, group(index), index, &mut link).await;
             last_announce = Some(Instant::now());
             if link.paused() {
@@ -423,7 +432,7 @@ pub async fn announce(
             }
         }
         let got = tokio::select! {
-            r = tokio::time::timeout(ANNOUNCE_PERIOD, sock.recv_from(&mut buf)) => r,
+            r = tokio::time::timeout(announce_period, sock.recv_from(&mut buf)) => r,
             _ = stop.changed() => break,
             r = async {
                 match address.as_mut() {

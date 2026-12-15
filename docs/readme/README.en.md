@@ -118,6 +118,7 @@ Uses your laptop or desktop's built-in PCIe / CNVi Wi-Fi card — no external US
 | **MediaTek** | `mtkradio` | MT7920 (`14C3:7920`) | On-Demand | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>Experimental; two-way on one PC</sub> |
 | **Realtek** | `devourer` | RTL8852CE | On demand | <img src="../badges/tier-gold.png" alt="Gold" height="24"> |
 | **Realtek** | `rtw89radio` | [RTL8922AE (`10EC:8922`, Wi-Fi 7)](../RTL8922AE.md) | On demand only | <img src="../badges/tier-gold.png" alt="Gold" height="24"><br><sub>Measured 22–33 MB/s</sub> |
+| **Realtek** | `rtw89radio` | [RTL8851BE (`10EC:B851`, `SUBSYS_E100105B`, `REV_00`)](../RTL8851BE.md) | On demand or experimental same-channel Wi-Fi | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>Two-way on one PC in Japan, concurrent on 6 and on demand indoors on 44</sub> |
 | **Realtek** | `devourer` | RTL8852BE (`10EC:B852` / `B85B`) | On demand | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>One PC tested, 32–40 MB/s both ways</sub> |
 | **Realtek** | `devourer` | RTL8822CE (`10EC:C822`) | On demand | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>One PC tested both ways; no frame aggregation yet</sub> |
 | **Realtek** | `devourer` | RTL8832CU (USB, `2357:0150`, C8852C die) | On demand only (WinUSB takeover, offline while active) | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>🧪 Experimental, two-way tested</sub> |

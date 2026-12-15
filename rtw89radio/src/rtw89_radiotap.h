@@ -73,27 +73,43 @@ inline std::span<const uint8_t> strip_fcs(std::span<const uint8_t> frame, bool a
     return frame.size() >= 4 ? frame.first(frame.size() - 4) : std::span<const uint8_t>{};
 }
 
-inline void append_rx_wire(std::span<const uint8_t> frame, int8_t dbm, uint8_t channel,
+inline void append_rx_wire(std::span<const uint8_t> frame, std::optional<int8_t> dbm, uint8_t channel,
                            std::vector<uint8_t>& batch) {
     // Owl synchronizes against its host clock. The BE RX descriptor's
     // free-running counter is not a radiotap TSFT, and the MPDU is FCS-free.
     if (frame.size() > kAwdldMaxFrame - sizeof(MinimalRadiotap)) return;
     MinimalRadiotap rt{};
     rt.version = 0;
-    rt.length = sizeof(rt);
-    rt.present = (1u << 3) | (1u << 5);
+    rt.length = dbm ? sizeof(rt) : offsetof(MinimalRadiotap, dbm);
+    rt.present = (1u << 3) | (dbm ? 1u << 5 : 0u);
     rt.freq_mhz = channel_to_mhz(channel);
     rt.flags = (channel <= 14) ? 0x0080u : 0x0100u; // Band, independent of RX rate.
-    rt.dbm = dbm;
+    rt.dbm = dbm.value_or(0);
 
     const radio_link_header hdr{static_cast<uint16_t>(RADIO_LINK_RX), 0,
-                                static_cast<uint32_t>(sizeof(rt) + frame.size())};
+                                static_cast<uint32_t>(rt.length + frame.size())};
     const size_t old_sz = batch.size();
-    batch.resize(old_sz + sizeof(hdr) + sizeof(rt) + frame.size());
+    batch.resize(old_sz + sizeof(hdr) + hdr.length);
     uint8_t* dst = batch.data() + old_sz;
     std::memcpy(dst, &hdr, sizeof(hdr));
-    std::memcpy(dst + sizeof(hdr), &rt, sizeof(rt));
-    std::memcpy(dst + sizeof(hdr) + sizeof(rt), frame.data(), frame.size());
+    std::memcpy(dst + sizeof(hdr), &rt, rt.length);
+    std::memcpy(dst + sizeof(hdr) + rt.length, frame.data(), frame.size());
+}
+
+inline void append_rx_wire(std::span<const uint8_t> frame, int8_t dbm, uint8_t channel,
+                           std::vector<uint8_t>& batch) {
+    append_rx_wire(frame, std::optional<int8_t>{dbm}, channel, batch);
+}
+
+inline bool append_ax_rx_wire(std::span<const uint8_t> descriptor, bool append_fcs, uint8_t channel,
+                              std::vector<uint8_t>& batch) {
+    const auto ax = parse_ax_rx_packet(descriptor);
+    if (!ax || ax->type != RxPktType::Wifi || ax->crc_or_icv_error) return false;
+    const auto frame = strip_fcs(ax->payload, append_fcs);
+    if (frame.size() < 16 || frame.size() > kAwdldMaxFrame - sizeof(MinimalRadiotap)) return false;
+    const auto before = batch.size();
+    append_rx_wire(frame, std::nullopt, channel, batch);
+    return batch.size() != before;
 }
 
 inline bool parse_tx_radiotap(std::span<const uint8_t> packet, std::span<const uint8_t>& frame,

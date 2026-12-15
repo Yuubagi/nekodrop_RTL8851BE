@@ -27,6 +27,7 @@ $ErrorActionPreference = 'Continue'
 # driver/regproxy/winawdl_regproxy.inf, driver/winusb/nekodrop_winusb.inf,
 # installer/report.ps1 and install.ps1.
 $SupportedIntelIds = @('43F0', 'A0F0', '02F0', '06F0', '34F0', '3DF0', '4DF0', '2723', '2725', '7A70', '7AF0', '51F0', '51F1', '54F0', '7F70', '7740', 'A840', '7E40', 'E440')
+$Rtl8851beBoardPattern = '^PCI\\VEN_10EC&DEV_B851&SUBSYS_E100105B&REV_00(?=\\|$)'
 $KnownCatalogIds = @($SupportedIntelIds | ForEach-Object { "8086:$_" }) + @('8086:272B', '10EC:C852', '10EC:B852', '10EC:B85B', '10EC:8922', '14C3:7902', '14C3:7920', '14C3:7961', '14C3:0608', '14C3:7922', '14C3:0616', '14C3:7925', '14C3:0717', '14C3:7927', '14C3:6639', '14C3:0738')
 # The USB adapters the radio drives over WinUSB ('vendor:device'), kept in step
 # with driver/winusb/nekodrop_winusb.inf and the installer/report tables.
@@ -158,7 +159,7 @@ function Resolve-RestoreTargetDevice($Devices, [string[]]$NekodropPublishedInfs 
   }
   foreach ($d in $pciDevs) {
     $pci = Get-PciVendorDevice $d.InstanceId
-    if ($KnownCatalogIds -contains $pci.Key) { return $d }
+    if ($KnownCatalogIds -contains $pci.Key -or $d.InstanceId -match $Rtl8851beBoardPattern) { return $d }
   }
   foreach ($d in $usbDevs) {
     $usb = Get-UsbVendorDevice $d.InstanceId
@@ -406,6 +407,10 @@ if ($SelfTest) {
   )
   $pickedRtw89 = Resolve-RestoreTargetDevice $rtw89Devs $pubProxy
   if (-not $pickedRtw89 -or $pickedRtw89.InstanceId -notmatch 'DEV_8922') { $fail += 'Realtek 10EC:8922 not selected' }
+  $rtl8851beOther = Dev 'PCI\VEN_10EC&DEV_B851&SUBSYS_E100105B&REV_01\4&1' 'rtwlane613' 'oem18.inf' 'Realtek Semiconductor Corp.'
+  $rtl8851beTested = Dev 'PCI\VEN_10EC&DEV_B851&SUBSYS_E100105B&REV_00\4&1' 'rtwlane613' 'oem19.inf' 'Realtek Semiconductor Corp.'
+  $pickedRtl8851be = Resolve-RestoreTargetDevice @($rtl8851beOther, $rtl8851beTested)
+  if ($pickedRtl8851be.InstanceId -ne $rtl8851beTested.InstanceId) { $fail += 'tested RTL8851BE board not selected for recovery' }
   $rtlPkg = Select-VendorInfPackage @() $store '10EC' 'C:\Windows' { param($p) $false } { param($p) '' }
   if ($rtlPkg -ne 'C:\Windows\INF\oem21.inf') { $fail += "Realtek store fallback picked '$rtlPkg', want oem21.inf" }
   $intelOnlyStore = @((Drv 'oem11.inf' 'netwtw14.inf' 'Intel Corporation' 'Net' '08/15/2024 23.80.0.7'))
@@ -559,6 +564,7 @@ $cardCandidates = foreach ($p in $presentCards) {
   $busInfo = Get-BusVendorDevice $p.InstanceId
   $svcName = "$($p.Service)".Trim()
   $needProps = ($ProxyServices -contains $svcName) -or ($KnownCatalogIds -contains $busInfo.Key) -or
+               ($p.InstanceId -match $Rtl8851beBoardPattern) -or
                ($KnownUsbCatalogIds -contains $busInfo.Key) -or
                ("$($p.Class)" -in 'WinAwdlRadio', 'USBDevice', 'Net', 'Unknown', '')
   if (-not $needProps) { continue }

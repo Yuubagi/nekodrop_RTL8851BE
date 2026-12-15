@@ -109,10 +109,10 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch RTL8922AE firmware
+      - name: Fetch RTL8922AE and RTL8851BE firmware
         shell: pwsh
         run: .\scripts\fetch-deps.ps1 -Rtw89Only
-      - name: Build RTL8922AE radio and self-test
+      - name: Build RTW89 radio and run both chip self-tests
         shell: pwsh
         run: .\scripts\build-radio-rtw89.ps1
   # RTL8832CU USB radio + WinUSB driver package. The winawdl/devourer sources
